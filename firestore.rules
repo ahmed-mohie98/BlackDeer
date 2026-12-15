@@ -36,30 +36,30 @@ service cloud.firestore {
 
     function isValidOrderFields(data) {
       return data.keys().hasAll([
-          'orderCode', 'fullName', 'phone', 'governorate', 'address',
-          'modelId', 'modelName', 'color', 'size', 'quantity',
-          'unitPriceEgp', 'shippingFeeEgp', 'totalEgp', 'notes',
+          'orderId', 'customerName', 'phone', 'governorate', 'address',
+          'modelId', 'model', 'color', 'size', 'quantity',
+          'unitPrice', 'shippingFee', 'totalAmount', 'notes',
           'status', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'orderCode', 'fullName', 'phone', 'governorate', 'address',
-          'modelId', 'modelName', 'color', 'size', 'quantity',
-          'unitPriceEgp', 'shippingFeeEgp', 'totalEgp', 'notes',
+          'orderId', 'customerName', 'phone', 'governorate', 'address',
+          'modelId', 'model', 'color', 'size', 'quantity',
+          'unitPrice', 'shippingFee', 'totalAmount', 'notes',
           'status', 'createdAt', 'updatedAt'
         ])
-        && data.orderCode is string && data.orderCode.size() >= 6 && data.orderCode.size() <= 24 && data.orderCode.matches('^BD-[0-9]{4}-[A-Z0-9]{4,8}$')
-        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100
+        && data.orderId is string && data.orderId.size() >= 6 && data.orderId.size() <= 24 && data.orderId.matches('^BD-[0-9]{4}-[A-Z0-9]{4,8}$')
+        && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 100
         && data.phone is string && data.phone.size() >= 10 && data.phone.size() <= 20 && data.phone.matches('^(\\+?20|0)?1[0125][0-9]{8}$')
         && data.governorate is string && data.governorate.size() >= 2 && data.governorate.size() <= 60
         && data.address is string && data.address.size() >= 8 && data.address.size() <= 300
         && data.modelId in ['olive-heavyweight', 'classic-black', 'heather-gray', 'off-white']
-        && data.modelName is string && data.modelName.size() >= 3 && data.modelName.size() <= 80
+        && data.model is string && data.model.size() >= 3 && data.model.size() <= 80
         && data.color in ['Olive Green', 'Classic Black', 'Heather Gray', 'Off-White', 'Deep Navy']
         && data.size in ['M', 'L', 'XL', 'XXL']
         && data.quantity is int && data.quantity >= 1 && data.quantity <= 10
-        && data.unitPriceEgp is number && data.unitPriceEgp >= 500 && data.unitPriceEgp <= 5000
-        && data.shippingFeeEgp is number && data.shippingFeeEgp >= 0 && data.shippingFeeEgp <= 500
-        && data.totalEgp is number && data.totalEgp == (data.unitPriceEgp * data.quantity + data.shippingFeeEgp)
+        && data.unitPrice is number && data.unitPrice >= 500 && data.unitPrice <= 5000
+        && data.shippingFee is number && data.shippingFee >= 0 && data.shippingFee <= 500
+        && data.totalAmount is number && data.totalAmount == (data.unitPrice * data.quantity + data.shippingFee)
         && data.notes is string && data.notes.size() <= 400
         && data.status in ['Pending Confirmation', 'Confirmed', 'Out for Delivery', 'Delivered', 'Cancelled']
         && data.createdAt is timestamp
@@ -75,20 +75,20 @@ service cloud.firestore {
     }
 
     // Orders collection: public COD booking creation; admin-only PII read & fulfillment updates
-    match /orders/{orderId} {
+    match /orders/{orderDocId} {
       allow get, list: if isAdmin();
-      allow create: if isValidId(orderId)
+      allow create: if isValidId(orderDocId)
         && isValidOrderFields(incoming())
         && incoming().status == 'Pending Confirmation'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isAdmin()
-        && isValidId(orderId)
+        && isValidId(orderDocId)
         && isValidOrderFields(incoming())
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
-      allow delete: if isAdmin() && isValidId(orderId);
+      allow delete: if isAdmin() && isValidId(orderDocId);
     }
 
     // Public non-PII shipping configuration

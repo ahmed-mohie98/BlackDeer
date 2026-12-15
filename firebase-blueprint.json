@@ -5,14 +5,14 @@
       "description": "Direct Cash-on-Delivery hoodie order booking submitted from the storefront.",
       "type": "object",
       "properties": {
-        "orderCode": {
+        "orderId": {
           "type": "string",
           "description": "Human-readable booking code (e.g. BD-2026-8F4K12).",
           "minLength": 6,
           "maxLength": 24,
           "pattern": "^BD-[0-9]{4}-[A-Z0-9]{4,8}$"
         },
-        "fullName": {
+        "customerName": {
           "type": "string",
           "description": "Customer full name.",
           "minLength": 2,
@@ -42,9 +42,9 @@
           "description": "Selected hoodie SKU identifier.",
           "enum": ["olive-heavyweight", "classic-black", "heather-gray", "off-white"]
         },
-        "modelName": {
+        "model": {
           "type": "string",
-          "description": "Display name of the selected hoodie.",
+          "description": "Display name of the selected hoodie model.",
           "minLength": 3,
           "maxLength": 80
         },
@@ -62,15 +62,15 @@
           "type": "integer",
           "description": "Number of hoodies ordered (1 to 10)."
         },
-        "unitPriceEgp": {
+        "unitPrice": {
           "type": "number",
           "description": "Unit price in EGP at time of booking."
         },
-        "shippingFeeEgp": {
+        "shippingFee": {
           "type": "number",
           "description": "Calculated flat shipping fee in EGP."
         },
-        "totalEgp": {
+        "totalAmount": {
           "type": "number",
           "description": "Total Cash-on-Delivery amount in EGP."
         },
@@ -96,19 +96,19 @@
         }
       },
       "required": [
-        "orderCode",
-        "fullName",
+        "orderId",
+        "customerName",
         "phone",
         "governorate",
         "address",
         "modelId",
-        "modelName",
+        "model",
         "color",
         "size",
         "quantity",
-        "unitPriceEgp",
-        "shippingFeeEgp",
-        "totalEgp",
+        "unitPrice",
+        "shippingFee",
+        "totalAmount",
         "notes",
         "status",
         "createdAt",
@@ -158,7 +158,7 @@
     }
   },
   "firestore": {
-    "/orders/{orderId}": {
+    "/orders/{orderDocId}": {
       "schema": { "$ref": "#/entities/OrderBooking" },
       "description": "Customer hoodie order bookings. Public create with strict schema validation; admin-only read, update, and delete."
     },

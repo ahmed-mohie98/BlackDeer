@@ -13,6 +13,8 @@ import {
   deleteOrderRecord,
   fetchAllOrders,
   fetchShippingConfig,
+  isFirebaseConfigured,
+  loadPendingOrderDraft,
   logOut,
   saveShippingConfig,
   signInWithGoogle,
@@ -646,7 +648,7 @@ function renderReceiptView() {
       </div>
       <div>
         <p class="receipt-kicker">Booking Received · ${escapeHtml(r.status)}</p>
-        <h3 class="receipt-title">Order #${escapeHtml(r.orderCode)} Confirmed</h3>
+        <h3 class="receipt-title">Order #${escapeHtml(r.orderId)} Confirmed</h3>
         <p class="receipt-sub">
           We will send a quick WhatsApp message to
           <span class="font-mono" style="font-weight: 500; color: var(--ink);">${escapeHtml(r.phone)}</span>
@@ -658,7 +660,7 @@ function renderReceiptView() {
     <dl class="receipt-dl">
       <div>
         <dt>Recipient</dt>
-        <dd>${escapeHtml(r.fullName)}</dd>
+        <dd>${escapeHtml(r.customerName)}</dd>
       </div>
       <div>
         <dt>Delivery Area</dt>
@@ -670,7 +672,7 @@ function renderReceiptView() {
       </div>
       <div>
         <dt>Hoodie Selection</dt>
-        <dd>${escapeHtml(r.modelName)} (${escapeHtml(r.color)})</dd>
+        <dd>${escapeHtml(r.model)} (${escapeHtml(r.color)})</dd>
       </div>
       <div>
         <dt>Size &amp; Quantity</dt>
@@ -685,18 +687,18 @@ function renderReceiptView() {
 
     <div class="receipt-totals">
       <div class="receipt-total-row">
-        <span>Subtotal (${r.quantity} × ${escapeHtml(formatEgp(r.unitPriceEgp))})</span>
-        <span class="font-mono tabular-nums" style="color: var(--ink);">${escapeHtml(formatEgp(r.unitPriceEgp * r.quantity))}</span>
+        <span>Subtotal (${r.quantity} × ${escapeHtml(formatEgp(r.unitPrice))})</span>
+        <span class="font-mono tabular-nums" style="color: var(--ink);">${escapeHtml(formatEgp(r.unitPrice * r.quantity))}</span>
       </div>
       <div class="receipt-total-row">
         <span>Flat Shipping Fee</span>
         <span class="font-mono tabular-nums" style="color: var(--ink);">
-          ${r.shippingFeeEgp === 0 ? '0 EGP (Free)' : escapeHtml(formatEgp(r.shippingFeeEgp))}
+          ${r.shippingFee === 0 ? '0 EGP (Free)' : escapeHtml(formatEgp(r.shippingFee))}
         </span>
       </div>
       <div class="receipt-total-grand">
         <span>Total Cash on Delivery</span>
-        <span class="font-mono tabular-nums">${escapeHtml(formatEgp(r.totalEgp))}</span>
+        <span class="font-mono tabular-nums">${escapeHtml(formatEgp(r.totalAmount))}</span>
       </div>
     </div>
 
@@ -811,12 +813,28 @@ function closeAdminDrawer() {
   if (!state.quickView.isOpen) {
     document.body.style.overflow = '';
   }
+  if (window.location.hash === '#admin' && window.history?.replaceState) {
+    window.history.replaceState(
+      null,
+      '',
+      window.location.pathname + window.location.search
+    );
+  }
 }
 
 function renderAdminDrawer() {
   if (!state.admin.isOpen) return;
   const bodyEl = document.getElementById('admin-drawer-body');
   if (!bodyEl) return;
+
+  if (!isFirebaseConfigured) {
+    bodyEl.innerHTML = `
+      <div class="alert-error" style="font-size: 13px;">
+        <span>Firebase is not configured in this environment. Add your <code>VITE_FIREBASE_*</code> environment variables or <code>firebase-applet-config.json</code> to enable Order Bookings &amp; Store Admin.</span>
+      </div>
+    `;
+    return;
+  }
 
   const { authReady, user, orders, loadingOrders, statusFilter, errorMessage, savingShipping } =
     state.admin;
@@ -840,6 +858,7 @@ function renderAdminDrawer() {
         <p style="font-size: 14px; color: var(--slate); margin-bottom: 20px;">
           Sign in with the store owner Google account to view customer bookings, update delivery status, and configure flat shipping fees.
         </p>
+        ${errorMessage ? `<div class="alert-error" style="margin-bottom: 16px; text-align: left;"><span>${escapeHtml(errorMessage)}</span></div>` : ''}
         <button type="button" id="admin-signin-btn" class="btn btn-gold" style="padding: 10px 20px; min-height: 44px; font-size: 14px;">
           Sign in with Google
         </button>
@@ -871,7 +890,7 @@ function renderAdminDrawer() {
     `;
     document
       .getElementById('admin-signout-btn')
-      ?.addEventListener('click', () => void logOut());
+      ?.addEventListener('click', () => void logOut().catch(() => {}));
     return;
   }
 
@@ -896,38 +915,46 @@ function renderAdminDrawer() {
         </div>`
       : `<div class="admin-orders-list">
           ${filteredOrders
-            .map(
-              (order) => `
+            .map((order) => {
+              const formattedDate = order.createdAtIso
+                ? new Date(order.createdAtIso).toLocaleString('en-EG', {
+                    month: 'short',
+                    day: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })
+                : '';
+              return `
               <div class="admin-order-card">
                 <div class="admin-order-top">
                   <div>
                     <p class="font-mono" style="font-size: 12px; font-weight: 600; color: var(--teal-dark);">
-                      ${escapeHtml(order.orderCode)}
+                      ${escapeHtml(order.orderId)}${formattedDate ? ` <span style="color: var(--slate); font-weight: 400;">· ${escapeHtml(formattedDate)}</span>` : ''}
                     </p>
                     <p style="font-size: 14px; font-weight: 600; color: var(--ink);">
-                      ${escapeHtml(order.fullName)} · <span class="font-mono">${escapeHtml(order.phone)}</span>
+                      ${escapeHtml(order.customerName)} · <span class="font-mono">${escapeHtml(order.phone)}</span>
                     </p>
                   </div>
                   <span class="font-mono tabular-nums" style="font-size: 14px; font-weight: 700; color: var(--navy);">
-                    ${escapeHtml(formatEgp(order.totalEgp))}
+                    ${escapeHtml(formatEgp(order.totalAmount))}
                   </span>
                 </div>
 
                 <div style="font-size: 12px; color: var(--slate); display: flex; flex-direction: column; gap: 4px;">
-                  <p><strong style="color: var(--ink);">${escapeHtml(order.modelName)}</strong> (${escapeHtml(order.color)}, Size ${escapeHtml(order.size)}, Qty ${order.quantity})</p>
+                  <p><strong style="color: var(--ink);">${escapeHtml(order.model)}</strong> (${escapeHtml(order.color)}, Size ${escapeHtml(order.size)}, Qty ${order.quantity})</p>
                   <p>${escapeHtml(order.governorate)} — ${escapeHtml(order.address)}</p>
                   ${order.notes ? `<p>Notes: ${escapeHtml(order.notes)}</p>` : ''}
                 </div>
 
                 <div class="admin-order-actions">
-                  <select data-order-status="${escapeHtml(order.id)}" aria-label="Status for ${escapeHtml(order.orderCode)}" class="input-control" style="width: auto; height: 36px; font-size: 12px; padding: 0 10px;">
+                  <select data-order-status="${escapeHtml(order.id)}" aria-label="Status for ${escapeHtml(order.orderId)}" class="input-control" style="width: auto; height: 36px; font-size: 12px; padding: 0 10px;">
                     ${ORDER_STATUSES.map(
                       (st) =>
                         `<option value="${escapeHtml(st)}" ${order.status === st ? 'selected' : ''}>${escapeHtml(st)}</option>`
                     ).join('')}
                   </select>
 
-                  <button type="button" data-delete-order="${escapeHtml(order.id)}" aria-label="Delete ${escapeHtml(order.orderCode)}" class="btn-delete">
+                  <button type="button" data-delete-order="${escapeHtml(order.id)}" aria-label="Delete ${escapeHtml(order.orderId)}" class="btn-delete">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="M3 6h18"></path>
                       <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path>
@@ -937,8 +964,8 @@ function renderAdminDrawer() {
                   </button>
                 </div>
               </div>
-            `
-            )
+            `;
+            })
             .join('')}
         </div>`;
 
@@ -1323,13 +1350,54 @@ function init() {
     state.orderForm.notes = e.target.value;
   });
 
+  // Restore any interrupted offline booking draft
+  const draft = loadPendingOrderDraft();
+  if (draft) {
+    if (draft.modelId && HOODIE_MODELS.some((m) => m.id === draft.modelId)) {
+      state.orderForm.modelId = draft.modelId;
+    }
+    if (draft.color) state.orderForm.color = String(draft.color);
+    if (draft.size && ['M', 'L', 'XL', 'XXL'].includes(draft.size)) {
+      state.orderForm.size = draft.size;
+    }
+    if (draft.quantity) {
+      state.orderForm.quantity = Math.max(1, Math.min(10, Number(draft.quantity) || 1));
+    }
+    if (draft.governorate && EGYPT_GOVERNORATES.includes(draft.governorate)) {
+      state.orderForm.governorate = draft.governorate;
+    }
+    state.orderForm.fullName = String(draft.fullName || '');
+    state.orderForm.phone = String(draft.phone || '');
+    state.orderForm.address = String(draft.address || '');
+    state.orderForm.notes = String(draft.notes || '');
+
+    const setFieldValue = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.value = val;
+    };
+    setFieldValue('order-full-name', state.orderForm.fullName);
+    setFieldValue('order-phone', state.orderForm.phone);
+    setFieldValue('order-address', state.orderForm.address);
+    setFieldValue('order-notes', state.orderForm.notes);
+    syncOrderColorOptions();
+  }
+
+  document.getElementById('order-retry-btn')?.addEventListener('click', () => {
+    const formEl = document.getElementById('order-booking-form');
+    if (formEl) {
+      formEl.requestSubmit();
+    }
+  });
+
   document
     .getElementById('order-booking-form')
     ?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const submitErrEl = document.getElementById('order-submit-error');
       const submitErrTextEl = document.getElementById('order-submit-error-text');
+      const retryBtnEl = document.getElementById('order-retry-btn');
       if (submitErrEl) submitErrEl.hidden = true;
+      if (retryBtnEl) retryBtnEl.hidden = true;
 
       if (!validateOrderForm()) return;
 
@@ -1344,11 +1412,13 @@ function init() {
         renderReceiptView();
         scrollToSection('order-booking');
       } catch (err) {
+        const isOffline = Boolean(err && err.isOffline);
         const msg =
           err instanceof Error && !err.message.startsWith('{')
             ? err.message
             : 'Unable to save your order right now. Please verify your details and try again.';
         if (submitErrTextEl) submitErrTextEl.textContent = msg;
+        if (retryBtnEl) retryBtnEl.hidden = !isOffline;
         if (submitErrEl) submitErrEl.hidden = false;
       } finally {
         state.submitting = false;
@@ -1356,7 +1426,14 @@ function init() {
       }
     });
 
-  // Store Admin Drawer Listeners
+  window.addEventListener('online', () => {
+    const submitErrEl = document.getElementById('order-submit-error');
+    if (submitErrEl && !submitErrEl.hidden) {
+      showToast('Back online — tap Retry Booking to confirm your order.');
+    }
+  });
+
+  // Store Admin Drawer Listeners & Protected #admin Route
   document
     .getElementById('open-admin-btn')
     ?.addEventListener('click', openAdminDrawer);
@@ -1365,6 +1442,12 @@ function init() {
     ?.addEventListener('click', closeAdminDrawer);
   document.getElementById('admin-drawer')?.addEventListener('click', (e) => {
     if (e.target.id === 'admin-drawer') closeAdminDrawer();
+  });
+
+  window.addEventListener('hashchange', () => {
+    if (window.location.hash === '#admin') {
+      openAdminDrawer();
+    }
   });
 
   // Global Escape Key Handler
@@ -1381,6 +1464,10 @@ function init() {
   renderOrderCalculator();
   renderReceiptView();
 
+  if (window.location.hash === '#admin') {
+    openAdminDrawer();
+  }
+
   // Sync Firebase Auth & Shipping Config
   subscribeToAuth((user) => {
     state.admin.user = user;
@@ -1394,11 +1481,13 @@ function init() {
     }
   });
 
-  void fetchShippingConfig().then((config) => {
-    state.shippingConfig = config;
-    renderOrderCalculator();
-    if (state.admin.isOpen) renderAdminDrawer();
-  });
+  fetchShippingConfig()
+    .then((config) => {
+      state.shippingConfig = config;
+      renderOrderCalculator();
+      if (state.admin.isOpen) renderAdminDrawer();
+    })
+    .catch(() => {});
 }
 
 document.addEventListener('DOMContentLoaded', init);

@@ -1389,6 +1389,31 @@ img {
   color: #B91C1C;
 }
 
+.alert-error-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.btn-retry {
+  padding: 7px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background-color: var(--white);
+  color: #991B1B;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.btn-retry:hover {
+  background-color: #FEE2E2;
+  border-color: #FCA5A5;
+}
+
 /* Summary Sidebar */
 .summary-kicker {
   font-size: 12px;

@@ -1,0 +1,174 @@
+{
+  "entities": {
+    "OrderBooking": {
+      "title": "OrderBooking",
+      "description": "Direct Cash-on-Delivery hoodie order booking submitted from the storefront.",
+      "type": "object",
+      "properties": {
+        "orderCode": {
+          "type": "string",
+          "description": "Human-readable booking code (e.g. BD-2026-8F4K12).",
+          "minLength": 6,
+          "maxLength": 24,
+          "pattern": "^BD-[0-9]{4}-[A-Z0-9]{4,8}$"
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Customer full name.",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "phone": {
+          "type": "string",
+          "description": "Egyptian mobile or WhatsApp number.",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^(\\+?20|0)?1[0125][0-9]{8}$"
+        },
+        "governorate": {
+          "type": "string",
+          "description": "Delivery governorate in Egypt.",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "address": {
+          "type": "string",
+          "description": "Detailed street, building, floor, and landmark address.",
+          "minLength": 8,
+          "maxLength": 300
+        },
+        "modelId": {
+          "type": "string",
+          "description": "Selected hoodie SKU identifier.",
+          "enum": ["olive-heavyweight", "classic-black", "heather-gray", "off-white"]
+        },
+        "modelName": {
+          "type": "string",
+          "description": "Display name of the selected hoodie.",
+          "minLength": 3,
+          "maxLength": 80
+        },
+        "color": {
+          "type": "string",
+          "description": "Selected color variant.",
+          "enum": ["Olive Green", "Classic Black", "Heather Gray", "Off-White", "Deep Navy"]
+        },
+        "size": {
+          "type": "string",
+          "description": "Selected hoodie size.",
+          "enum": ["M", "L", "XL", "XXL"]
+        },
+        "quantity": {
+          "type": "integer",
+          "description": "Number of hoodies ordered (1 to 10)."
+        },
+        "unitPriceEgp": {
+          "type": "number",
+          "description": "Unit price in EGP at time of booking."
+        },
+        "shippingFeeEgp": {
+          "type": "number",
+          "description": "Calculated flat shipping fee in EGP."
+        },
+        "totalEgp": {
+          "type": "number",
+          "description": "Total Cash-on-Delivery amount in EGP."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional delivery or sizing confirmation notes.",
+          "maxLength": 400
+        },
+        "status": {
+          "type": "string",
+          "description": "Order fulfillment status.",
+          "enum": ["Pending Confirmation", "Confirmed", "Out for Delivery", "Delivered", "Cancelled"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the booking was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the booking was last updated."
+        }
+      },
+      "required": [
+        "orderCode",
+        "fullName",
+        "phone",
+        "governorate",
+        "address",
+        "modelId",
+        "modelName",
+        "color",
+        "size",
+        "quantity",
+        "unitPriceEgp",
+        "shippingFeeEgp",
+        "totalEgp",
+        "notes",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ShippingSettings": {
+      "title": "ShippingSettings",
+      "description": "Configurable flat shipping fee and free-shipping threshold.",
+      "type": "object",
+      "properties": {
+        "flatShippingFeeEgp": {
+          "type": "number",
+          "description": "Standard flat shipping fee in EGP."
+        },
+        "freeShippingMinQty": {
+          "type": "integer",
+          "description": "Minimum hoodie quantity required for complimentary shipping."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last shipping configuration update."
+        }
+      },
+      "required": ["flatShippingFeeEgp", "freeShippingMinQty", "updatedAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Store administrator access marker.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["email", "role", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderBooking" },
+      "description": "Customer hoodie order bookings. Public create with strict schema validation; admin-only read, update, and delete."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/ShippingSettings" },
+      "description": "Publicly readable non-PII shipping configuration (/settings/shipping), writable only by verified store admin."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Store admin allowlist records."
+    }
+  }
+}

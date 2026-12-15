@@ -1,0 +1,112 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Primitive helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'moheya309@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidOrderFields(data) {
+      return data.keys().hasAll([
+          'orderCode', 'fullName', 'phone', 'governorate', 'address',
+          'modelId', 'modelName', 'color', 'size', 'quantity',
+          'unitPriceEgp', 'shippingFeeEgp', 'totalEgp', 'notes',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'orderCode', 'fullName', 'phone', 'governorate', 'address',
+          'modelId', 'modelName', 'color', 'size', 'quantity',
+          'unitPriceEgp', 'shippingFeeEgp', 'totalEgp', 'notes',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && data.orderCode is string && data.orderCode.size() >= 6 && data.orderCode.size() <= 24 && data.orderCode.matches('^BD-[0-9]{4}-[A-Z0-9]{4,8}$')
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100
+        && data.phone is string && data.phone.size() >= 10 && data.phone.size() <= 20 && data.phone.matches('^(\\+?20|0)?1[0125][0-9]{8}$')
+        && data.governorate is string && data.governorate.size() >= 2 && data.governorate.size() <= 60
+        && data.address is string && data.address.size() >= 8 && data.address.size() <= 300
+        && data.modelId in ['olive-heavyweight', 'classic-black', 'heather-gray', 'off-white']
+        && data.modelName is string && data.modelName.size() >= 3 && data.modelName.size() <= 80
+        && data.color in ['Olive Green', 'Classic Black', 'Heather Gray', 'Off-White', 'Deep Navy']
+        && data.size in ['M', 'L', 'XL', 'XXL']
+        && data.quantity is int && data.quantity >= 1 && data.quantity <= 10
+        && data.unitPriceEgp is number && data.unitPriceEgp >= 500 && data.unitPriceEgp <= 5000
+        && data.shippingFeeEgp is number && data.shippingFeeEgp >= 0 && data.shippingFeeEgp <= 500
+        && data.totalEgp is number && data.totalEgp == (data.unitPriceEgp * data.quantity + data.shippingFeeEgp)
+        && data.notes is string && data.notes.size() <= 400
+        && data.status in ['Pending Confirmation', 'Confirmed', 'Out for Delivery', 'Delivered', 'Cancelled']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidShippingSettings(data) {
+      return data.keys().hasAll(['flatShippingFeeEgp', 'freeShippingMinQty', 'updatedAt'])
+        && data.keys().hasOnly(['flatShippingFeeEgp', 'freeShippingMinQty', 'updatedAt'])
+        && data.flatShippingFeeEgp is number && data.flatShippingFeeEgp >= 0 && data.flatShippingFeeEgp <= 500
+        && data.freeShippingMinQty is int && data.freeShippingMinQty >= 1 && data.freeShippingMinQty <= 20
+        && data.updatedAt is timestamp;
+    }
+
+    // Orders collection: public COD booking creation; admin-only PII read & fulfillment updates
+    match /orders/{orderId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(orderId)
+        && isValidOrderFields(incoming())
+        && incoming().status == 'Pending Confirmation'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(orderId)
+        && isValidOrderFields(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    // Public non-PII shipping configuration
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'shipping';
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(settingId)
+        && settingId == 'shipping'
+        && isValidShippingSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Admin allowlist (read-only for existing admins, immutable from client)
+    match /admins/{adminUid} {
+      allow get: if isAdmin() && isValidId(adminUid);
+      allow list, create, update, delete: if false;
+    }
+  }
+}

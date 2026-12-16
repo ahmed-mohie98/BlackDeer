@@ -2,7 +2,7 @@
   "entities": {
     "OrderBooking": {
       "title": "OrderBooking",
-      "description": "Direct Cash-on-Delivery hoodie order booking submitted from the storefront.",
+      "description": "Multi-item hoodie order booking submitted from the storefront with selectable payment method.",
       "type": "object",
       "properties": {
         "orderId": {
@@ -37,34 +37,22 @@
           "minLength": 8,
           "maxLength": 300
         },
-        "modelId": {
+        "paymentMethod": {
           "type": "string",
-          "description": "Selected hoodie SKU identifier.",
-          "enum": ["olive-heavyweight", "classic-black", "heather-gray", "off-white"]
+          "description": "Selected payment method.",
+          "enum": ["Cash on Delivery (COD)", "InstaPay / Bank Transfer", "Mobile Wallet"]
         },
-        "model": {
-          "type": "string",
-          "description": "Display name of the selected hoodie model.",
-          "minLength": 3,
-          "maxLength": 80
+        "items": {
+          "type": "array",
+          "description": "Ordered cart line items (1 to 20 items), each containing modelId, model, color, size, quantity, unitPrice, and lineTotal."
         },
-        "color": {
-          "type": "string",
-          "description": "Selected color variant.",
-          "enum": ["Olive Green", "Classic Black", "Heather Gray", "Off-White", "Deep Navy"]
-        },
-        "size": {
-          "type": "string",
-          "description": "Selected hoodie size.",
-          "enum": ["M", "L", "XL", "XXL"]
-        },
-        "quantity": {
+        "totalQuantity": {
           "type": "integer",
-          "description": "Number of hoodies ordered (1 to 10)."
+          "description": "Total number of hoodies across all cart line items (1 to 50)."
         },
-        "unitPrice": {
+        "subtotalAmount": {
           "type": "number",
-          "description": "Unit price in EGP at time of booking."
+          "description": "Sum of all item lineTotals in EGP before shipping."
         },
         "shippingFee": {
           "type": "number",
@@ -72,7 +60,7 @@
         },
         "totalAmount": {
           "type": "number",
-          "description": "Total Cash-on-Delivery amount in EGP."
+          "description": "Estimated total payable amount in EGP (subtotalAmount + shippingFee)."
         },
         "notes": {
           "type": "string",
@@ -101,12 +89,10 @@
         "phone",
         "governorate",
         "address",
-        "modelId",
-        "model",
-        "color",
-        "size",
-        "quantity",
-        "unitPrice",
+        "paymentMethod",
+        "items",
+        "totalQuantity",
+        "subtotalAmount",
         "shippingFee",
         "totalAmount",
         "notes",
@@ -126,7 +112,7 @@
         },
         "freeShippingMinQty": {
           "type": "integer",
-          "description": "Minimum hoodie quantity required for complimentary shipping."
+          "description": "Minimum total hoodie quantity required for complimentary shipping."
         },
         "updatedAt": {
           "type": "string",
@@ -160,7 +146,7 @@
   "firestore": {
     "/orders/{orderDocId}": {
       "schema": { "$ref": "#/entities/OrderBooking" },
-      "description": "Customer hoodie order bookings. Public create with strict schema validation; admin-only read, update, and delete."
+      "description": "Multi-item customer hoodie order bookings. Public create with strict schema validation; admin-only read, update, and delete."
     },
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/ShippingSettings" },

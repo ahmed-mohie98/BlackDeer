@@ -34,7 +34,54 @@ service cloud.firestore {
       );
     }
 
-    function isValidOrderFields(data) {
+    function isValidCartItem(item) {
+      return item is map
+        && item.keys().hasAll([
+          'modelId', 'model', 'color', 'size', 'quantity', 'unitPrice', 'lineTotal'
+        ])
+        && item.keys().hasOnly([
+          'modelId', 'model', 'color', 'size', 'quantity', 'unitPrice', 'lineTotal'
+        ])
+        && item.modelId in ['olive-heavyweight', 'classic-black', 'heather-gray', 'off-white']
+        && item.model is string && item.model.size() >= 3 && item.model.size() <= 80
+        && item.color in ['Olive Green', 'Classic Black', 'Heather Gray', 'Off-White', 'Deep Navy']
+        && item.size in ['M', 'L', 'XL', 'XXL']
+        && item.quantity is int && item.quantity >= 1 && item.quantity <= 10
+        && item.unitPrice is number && item.unitPrice >= 500 && item.unitPrice <= 5000
+        && item.lineTotal is number && item.lineTotal == (item.unitPrice * item.quantity);
+    }
+
+    function isValidCartOrderFields(data) {
+      return data.keys().hasAll([
+          'orderId', 'customerName', 'phone', 'governorate', 'address',
+          'paymentMethod', 'items', 'totalQuantity', 'subtotalAmount',
+          'shippingFee', 'totalAmount', 'notes', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'orderId', 'customerName', 'phone', 'governorate', 'address',
+          'paymentMethod', 'items', 'totalQuantity', 'subtotalAmount',
+          'shippingFee', 'totalAmount', 'notes', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.orderId is string && data.orderId.size() >= 6 && data.orderId.size() <= 24 && data.orderId.matches('^BD-[0-9]{4}-[A-Z0-9]{4,8}$')
+        && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 100
+        && data.phone is string && data.phone.size() >= 10 && data.phone.size() <= 20 && data.phone.matches('^(\\+?20|0)?1[0125][0-9]{8}$')
+        && data.governorate is string && data.governorate.size() >= 2 && data.governorate.size() <= 60
+        && data.address is string && data.address.size() >= 8 && data.address.size() <= 300
+        && data.paymentMethod in ['Cash on Delivery (COD)', 'InstaPay / Bank Transfer', 'Mobile Wallet']
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 20
+        && isValidCartItem(data.items[0])
+        && data.totalQuantity is int && data.totalQuantity >= 1 && data.totalQuantity <= 50
+        && data.subtotalAmount is number && data.subtotalAmount >= 500 && data.subtotalAmount <= 250000
+        && (data.items.size() == 1 ? data.subtotalAmount == data.items[0].lineTotal : data.subtotalAmount >= data.items[0].lineTotal)
+        && data.shippingFee is number && data.shippingFee >= 0 && data.shippingFee <= 500
+        && data.totalAmount is number && data.totalAmount == (data.subtotalAmount + data.shippingFee)
+        && data.notes is string && data.notes.size() <= 400
+        && data.status in ['Pending Confirmation', 'Confirmed', 'Out for Delivery', 'Delivered', 'Cancelled']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLegacyOrderFields(data) {
       return data.keys().hasAll([
           'orderId', 'customerName', 'phone', 'governorate', 'address',
           'modelId', 'model', 'color', 'size', 'quantity',
@@ -74,17 +121,17 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // Orders collection: public COD booking creation; admin-only PII read & fulfillment updates
+    // Orders collection: public order creation (multi-item cart + paymentMethod); admin-only PII read & fulfillment updates
     match /orders/{orderDocId} {
       allow get, list: if isAdmin();
       allow create: if isValidId(orderDocId)
-        && isValidOrderFields(incoming())
+        && isValidCartOrderFields(incoming())
         && incoming().status == 'Pending Confirmation'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isAdmin()
         && isValidId(orderDocId)
-        && isValidOrderFields(incoming())
+        && (isValidCartOrderFields(incoming()) || isValidLegacyOrderFields(incoming()))
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);

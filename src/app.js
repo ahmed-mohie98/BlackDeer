@@ -4,18 +4,23 @@ import {
   EGYPT_PHONE_REGEX,
   HOODIE_MODELS,
   ORDER_STATUSES,
+  PAYMENT_METHODS,
   SIZE_GUIDE,
   formatEgp,
   normalizeEgyptianPhone,
 } from './catalog.js';
 import {
   ADMIN_EMAIL,
+  buildWhatsAppOrderMessage,
+  buildWhatsAppOrderUrl,
   deleteOrderRecord,
   fetchAllOrders,
   fetchShippingConfig,
   isFirebaseConfigured,
+  loadCartItems,
   loadPendingOrderDraft,
   logOut,
+  saveCartItems,
   saveShippingConfig,
   signInWithGoogle,
   submitOrderBooking,
@@ -45,15 +50,21 @@ const state = {
     recommendedSize: 'L',
   },
   shippingConfig: { ...DEFAULT_SHIPPING_CONFIG },
+  cart: [],
+  cartDrawerOpen: false,
+  addItemPanelOpen: true,
+  itemBuilder: {
+    modelId: HOODIE_MODELS[0].id,
+    color: HOODIE_MODELS[0].primaryColor,
+    size: 'L',
+    quantity: 1,
+  },
   orderForm: {
     fullName: '',
     phone: '',
     governorate: 'Cairo',
     address: '',
-    modelId: HOODIE_MODELS[0].id,
-    color: HOODIE_MODELS[0].primaryColor,
-    size: 'L',
-    quantity: 1,
+    paymentMethod: PAYMENT_METHODS[0].id,
     notes: '',
   },
   errors: {},
@@ -64,6 +75,7 @@ const state = {
     product: null,
     color: HOODIE_MODELS[0].primaryColor,
     size: 'L',
+    quantity: 1,
     imageFailed: false,
   },
   admin: {
@@ -102,9 +114,9 @@ function showToast(message) {
   }, 3400);
 }
 
-function getSelectedProduct() {
+function getBuilderProduct() {
   return (
-    HOODIE_MODELS.find((m) => m.id === state.orderForm.modelId) ||
+    HOODIE_MODELS.find((m) => m.id === state.itemBuilder.modelId) ||
     HOODIE_MODELS[0]
   );
 }
@@ -113,6 +125,294 @@ function getActiveColorOption(product, desiredColor) {
   return (
     product.colors.find((c) => c.name === desiredColor) || product.colors[0]
   );
+}
+
+function getPaymentMethodInfo(methodId) {
+  return (
+    PAYMENT_METHODS.find((m) => m.id === methodId) || PAYMENT_METHODS[0]
+  );
+}
+
+/* ---------------- Cart Management ---------------- */
+function getCartMetrics() {
+  const totalQuantity = state.cart.reduce((sum, item) => sum + item.quantity, 0);
+  const subtotalAmount = state.cart.reduce(
+    (sum, item) => sum + item.unitPrice * item.quantity,
+    0
+  );
+  const { flatShippingFeeEgp, freeShippingMinQty } = state.shippingConfig;
+  const qualifiesFree = totalQuantity >= freeShippingMinQty;
+  const shippingFee =
+    totalQuantity === 0 ? 0 : qualifiesFree ? 0 : flatShippingFeeEgp;
+  const totalAmount = subtotalAmount + shippingFee;
+
+  return {
+    totalQuantity,
+    subtotalAmount,
+    shippingFee,
+    totalAmount,
+    qualifiesFree,
+    freeShippingMinQty,
+    flatShippingFeeEgp,
+  };
+}
+
+function persistAndRefreshCart() {
+  saveCartItems(state.cart);
+  if (state.cart.length > 0 && state.errors.cart) {
+    delete state.errors.cart;
+    renderValidationErrors();
+  }
+  if (state.cart.length === 0) {
+    state.addItemPanelOpen = true;
+  }
+  renderHeaderCartBadge();
+  renderCheckoutCart();
+  renderOrderCalculator();
+  if (state.cartDrawerOpen) {
+    renderCartDrawer();
+  }
+}
+
+function addItemToCart(modelId, color, size, quantity = 1) {
+  const product = HOODIE_MODELS.find((m) => m.id === modelId);
+  if (!product) return false;
+
+  const colorObj = getActiveColorOption(product, color);
+  const validSize = ['M', 'L', 'XL', 'XXL'].includes(size) ? size : 'L';
+  const qtyToAdd = Math.max(1, Math.min(10, Math.round(Number(quantity) || 1)));
+  const key = `${product.id}__${colorObj.name}__${validSize}`;
+
+  const existing = state.cart.find((item) => item.key === key);
+  if (existing) {
+    existing.quantity = Math.min(10, existing.quantity + qtyToAdd);
+  } else {
+    if (state.cart.length >= 20) {
+      showToast('Cart limit reached (up to 20 line items per order).');
+      return false;
+    }
+    state.cart.push({
+      key,
+      modelId: product.id,
+      model: product.name,
+      color: colorObj.name,
+      size: validSize,
+      quantity: qtyToAdd,
+      unitPrice: product.priceEgp,
+      imageUrl: colorObj.imageUrl,
+    });
+  }
+
+  state.confirmedReceipt = null;
+  renderReceiptView();
+  persistAndRefreshCart();
+  return true;
+}
+
+function updateCartItemQty(itemKey, delta) {
+  const item = state.cart.find((entry) => entry.key === itemKey);
+  if (!item) return;
+
+  const nextQty = item.quantity + delta;
+  if (nextQty <= 0) {
+    state.cart = state.cart.filter((entry) => entry.key !== itemKey);
+  } else {
+    item.quantity = Math.min(10, nextQty);
+  }
+  persistAndRefreshCart();
+}
+
+function removeCartItem(itemKey) {
+  state.cart = state.cart.filter((entry) => entry.key !== itemKey);
+  persistAndRefreshCart();
+}
+
+function renderHeaderCartBadge() {
+  const { totalQuantity } = getCartMetrics();
+  const badgeEl = document.getElementById('header-cart-count');
+  if (badgeEl) {
+    badgeEl.textContent = String(totalQuantity);
+  }
+}
+
+/* ---------------- Cart Drawer ---------------- */
+function openCartDrawer() {
+  state.cartDrawerOpen = true;
+  const drawer = document.getElementById('cart-drawer');
+  if (drawer) {
+    drawer.hidden = false;
+    document.body.style.overflow = 'hidden';
+  }
+  renderCartDrawer();
+}
+
+function closeCartDrawer() {
+  state.cartDrawerOpen = false;
+  const drawer = document.getElementById('cart-drawer');
+  if (drawer) drawer.hidden = true;
+  if (!state.quickView.isOpen && !state.admin.isOpen) {
+    document.body.style.overflow = '';
+  }
+}
+
+function renderCartDrawer() {
+  if (!state.cartDrawerOpen) return;
+  const titleEl = document.getElementById('cart-drawer-title');
+  const bodyEl = document.getElementById('cart-drawer-body');
+  if (!bodyEl) return;
+
+  const metrics = getCartMetrics();
+  if (titleEl) {
+    titleEl.textContent = `Your Bag (${metrics.totalQuantity} ${metrics.totalQuantity === 1 ? 'item' : 'items'})`;
+  }
+
+  if (state.cart.length === 0) {
+    bodyEl.innerHTML = `
+      <div class="cart-drawer-empty">
+        <p style="font-size: 16px; font-weight: 600; color: var(--ink);">
+          Your cart is currently empty
+        </p>
+        <p style="font-size: 13px; color: var(--slate); max-width: 32ch;">
+          Explore the winter hoodie collection and add one or more colors and sizes to get started.
+        </p>
+        <button type="button" id="cart-browse-btn" class="btn btn-gold" style="padding: 12px 20px; min-height: 44px; font-size: 13px; margin-top: 8px;">
+          Browse Collection
+        </button>
+      </div>
+    `;
+    document
+      .getElementById('cart-browse-btn')
+      ?.addEventListener('click', () => {
+        closeCartDrawer();
+        scrollToSection('collection');
+      });
+    return;
+  }
+
+  const itemsHtml = state.cart
+    .map(
+      (item) => `
+      <div class="cart-item-row">
+        <div class="cart-item-main">
+          <img
+            src="${escapeHtml(item.imageUrl)}"
+            alt="${escapeHtml(item.model)} in ${escapeHtml(item.color)}"
+            referrerpolicy="no-referrer"
+            class="cart-item-thumb"
+          />
+          <div class="cart-item-info">
+            <p class="cart-item-title">${escapeHtml(item.model)}</p>
+            <p class="cart-item-meta">${escapeHtml(item.color)} · Size <span class="font-mono">${escapeHtml(item.size)}</span></p>
+            <p class="cart-item-meta font-mono">${escapeHtml(formatEgp(item.unitPrice))} each</p>
+          </div>
+        </div>
+
+        <div class="cart-item-controls">
+          <div class="qty-stepper qty-stepper--sm">
+            <button type="button" data-cart-dec="${escapeHtml(item.key)}" class="qty-btn" aria-label="Decrease quantity of ${escapeHtml(item.model)}">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14"></path>
+              </svg>
+            </button>
+            <span class="qty-value">${item.quantity}</span>
+            <button type="button" data-cart-inc="${escapeHtml(item.key)}" class="qty-btn" aria-label="Increase quantity of ${escapeHtml(item.model)}">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14"></path>
+                <path d="M12 5v14"></path>
+              </svg>
+            </button>
+          </div>
+
+          <span class="cart-item-subtotal">${escapeHtml(formatEgp(item.unitPrice * item.quantity))}</span>
+
+          <button type="button" data-cart-remove="${escapeHtml(item.key)}" class="cart-remove-btn" aria-label="Remove ${escapeHtml(item.model)}">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 6h18"></path>
+              <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path>
+              <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+    `
+    )
+    .join('');
+
+  bodyEl.innerHTML = `
+    <div style="display: flex; flex-direction: column; gap: 10px;">
+      ${itemsHtml}
+    </div>
+
+    <div class="cart-drawer-footer">
+      <div class="cart-drawer-totals">
+        <div class="cart-drawer-total-row">
+          <span>Cart Subtotal (${metrics.totalQuantity} pcs)</span>
+          <span class="font-mono tabular-nums" style="color: var(--ink); font-weight: 600;">
+            ${escapeHtml(formatEgp(metrics.subtotalAmount))}
+          </span>
+        </div>
+        <div class="cart-drawer-total-row">
+          <span>Shipping (${metrics.qualifiesFree ? 'Free Unlocked' : 'Standard Flat'})</span>
+          <span class="font-mono tabular-nums" style="color: var(--ink); font-weight: 600;">
+            ${metrics.shippingFee === 0 ? 'FREE' : escapeHtml(formatEgp(metrics.shippingFee))}
+          </span>
+        </div>
+        <div class="cart-drawer-total-row cart-drawer-grand">
+          <span>Estimated Total</span>
+          <span class="font-mono tabular-nums">
+            ${escapeHtml(formatEgp(metrics.totalAmount))}
+          </span>
+        </div>
+      </div>
+
+      <p style="font-size: 12px; color: var(--teal-dark); font-weight: 500;">
+        ${
+          metrics.qualifiesFree
+            ? 'Complimentary shipping unlocked for your cart.'
+            : `Add ${metrics.freeShippingMinQty - metrics.totalQuantity} more hoodie${metrics.freeShippingMinQty - metrics.totalQuantity === 1 ? '' : 's'} for free shipping.`
+        }
+      </p>
+
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <button type="button" id="cart-checkout-btn" class="btn btn-gold" style="width: 100%; padding: 14px 20px; min-height: 46px; font-size: 14px;">
+          Proceed to Checkout · ${escapeHtml(formatEgp(metrics.totalAmount))}
+        </button>
+        <button type="button" id="cart-continue-btn" class="btn btn-secondary-light" style="width: 100%; padding: 12px 16px; min-height: 42px; font-size: 13px;">
+          Add More Hoodies
+        </button>
+      </div>
+    </div>
+  `;
+
+  bodyEl.querySelectorAll('[data-cart-dec]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      updateCartItemQty(btn.getAttribute('data-cart-dec'), -1);
+    });
+  });
+  bodyEl.querySelectorAll('[data-cart-inc]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      updateCartItemQty(btn.getAttribute('data-cart-inc'), 1);
+    });
+  });
+  bodyEl.querySelectorAll('[data-cart-remove]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      removeCartItem(btn.getAttribute('data-cart-remove'));
+    });
+  });
+
+  document
+    .getElementById('cart-checkout-btn')
+    ?.addEventListener('click', () => {
+      closeCartDrawer();
+      scrollToSection('order-booking');
+    });
+
+  document
+    .getElementById('cart-continue-btn')
+    ?.addEventListener('click', () => {
+      closeCartDrawer();
+      scrollToSection('collection');
+    });
 }
 
 /* ---------------- Product Grid ---------------- */
@@ -232,7 +532,7 @@ function renderProductGrid() {
 
                 <button
                   type="button"
-                  data-action="select-order"
+                  data-action="add-to-cart"
                   data-model-id="${escapeHtml(product.id)}"
                   class="btn btn-gold card-action-btn"
                 >
@@ -241,7 +541,7 @@ function renderProductGrid() {
                     <path d="M3 6h18"></path>
                     <path d="M16 10a4 4 0 0 1-8 0"></path>
                   </svg>
-                  <span>Select &amp; Order</span>
+                  <span>Add to Cart</span>
                 </button>
               </div>
             </div>
@@ -310,7 +610,7 @@ function renderSizeGuide() {
   if (weightValEl) weightValEl.textContent = `${state.fit.weightKg} kg`;
   if (recSizeEl) recSizeEl.textContent = state.fit.recommendedSize;
   if (applyLabelEl) {
-    applyLabelEl.textContent = `Order Size ${state.fit.recommendedSize}`;
+    applyLabelEl.textContent = `Apply Size ${state.fit.recommendedSize}`;
   }
 
   document.querySelectorAll('#fit-pref-group .fit-pref-btn').forEach((btn) => {
@@ -330,7 +630,8 @@ function openQuickView(modelId, colorOverride) {
     isOpen: true,
     product,
     color: chosenColor,
-    size: state.orderForm.size || 'L',
+    size: state.itemBuilder.size || 'L',
+    quantity: 1,
     imageFailed: false,
   };
   renderQuickViewModal();
@@ -347,13 +648,13 @@ function closeQuickView() {
   state.quickView.isOpen = false;
   const modal = document.getElementById('quick-view-modal');
   if (modal) modal.hidden = true;
-  if (!state.admin.isOpen) {
+  if (!state.admin.isOpen && !state.cartDrawerOpen) {
     document.body.style.overflow = '';
   }
 }
 
 function renderQuickViewModal() {
-  const { product, color, size, imageFailed } = state.quickView;
+  const { product, color, size, quantity, imageFailed } = state.quickView;
   if (!product) return;
 
   const colorObj = getActiveColorOption(product, color);
@@ -387,9 +688,10 @@ function renderQuickViewModal() {
   setText('quick-view-title', product.name);
   setText('modal-price', formatEgp(product.priceEgp));
   setText('modal-color-label', colorObj.name);
+  setText('modal-qty-display', String(quantity));
   setText(
     'modal-select-order-label',
-    `Select & Order (${colorObj.name} · ${size})`
+    `Add to Cart (${colorObj.name} · ${size} × ${quantity})`
   );
 
   const availEl = document.getElementById('modal-availability');
@@ -454,7 +756,7 @@ function renderQuickViewModal() {
   }
 }
 
-/* ---------------- Order Booking & Real-Time Price Calculator ---------------- */
+/* ---------------- Checkout Cart, Payment Methods & Real-Time Price Calculator ---------------- */
 function populateOrderSelects() {
   const modelSelect = document.getElementById('order-model');
   if (modelSelect) {
@@ -474,10 +776,10 @@ function populateOrderSelects() {
 }
 
 function syncOrderColorOptions() {
-  const product = getSelectedProduct();
+  const product = getBuilderProduct();
   const colorSelect = document.getElementById('order-color');
-  const activeColor = getActiveColorOption(product, state.orderForm.color);
-  state.orderForm.color = activeColor.name;
+  const activeColor = getActiveColorOption(product, state.itemBuilder.color);
+  state.itemBuilder.color = activeColor.name;
 
   if (colorSelect) {
     colorSelect.innerHTML = product.colors
@@ -490,18 +792,141 @@ function syncOrderColorOptions() {
   }
 }
 
+function renderPaymentMethods() {
+  const groupEl = document.getElementById('order-payment-group');
+  const instructionsEl = document.getElementById('payment-instructions-box');
+  const activeMethod = getPaymentMethodInfo(state.orderForm.paymentMethod);
+
+  if (groupEl) {
+    groupEl.innerHTML = PAYMENT_METHODS.map((method) => {
+      const selected = method.id === activeMethod.id;
+      return `
+        <button
+          type="button"
+          role="radio"
+          aria-checked="${selected ? 'true' : 'false'}"
+          data-payment-method="${escapeHtml(method.id)}"
+          class="payment-method-card ${selected ? 'is-selected' : ''}"
+        >
+          <div class="payment-method-top">
+            <span class="payment-radio-dot" aria-hidden="true"></span>
+            <span class="payment-method-title">${escapeHtml(method.shortLabel)}</span>
+          </div>
+          <span class="payment-method-desc">${escapeHtml(method.description)}</span>
+        </button>
+      `;
+    }).join('');
+  }
+
+  if (instructionsEl) {
+    instructionsEl.innerHTML = `<strong>${escapeHtml(activeMethod.label)}:</strong> ${escapeHtml(activeMethod.instructions)}`;
+  }
+}
+
+function renderCheckoutCart() {
+  const listEl = document.getElementById('checkout-cart-list');
+  const countLabelEl = document.getElementById('checkout-cart-count-label');
+  const panelEl = document.getElementById('checkout-add-item-panel');
+  const toggleBtn = document.getElementById('toggle-add-item-btn');
+  const { totalQuantity } = getCartMetrics();
+
+  if (countLabelEl) {
+    countLabelEl.textContent = `${totalQuantity} ${totalQuantity === 1 ? 'piece' : 'pieces'}`;
+  }
+
+  const showPanel = state.cart.length === 0 || state.addItemPanelOpen;
+  if (panelEl) panelEl.hidden = !showPanel;
+  if (toggleBtn) {
+    toggleBtn.textContent = showPanel ? 'Hide Builder' : '+ Add Hoodie';
+    toggleBtn.hidden = state.cart.length === 0;
+  }
+
+  if (!listEl) return;
+
+  if (state.cart.length === 0) {
+    listEl.innerHTML = `
+      <div class="cart-empty-inline">
+        No hoodies in your cart yet. Pick a model, color, and size below to add your first item.
+      </div>
+    `;
+    return;
+  }
+
+  listEl.innerHTML = state.cart
+    .map(
+      (item) => `
+      <div class="cart-item-row">
+        <div class="cart-item-main">
+          <img
+            src="${escapeHtml(item.imageUrl)}"
+            alt="${escapeHtml(item.model)} in ${escapeHtml(item.color)}"
+            referrerpolicy="no-referrer"
+            class="cart-item-thumb"
+          />
+          <div class="cart-item-info">
+            <p class="cart-item-title">${escapeHtml(item.model)}</p>
+            <p class="cart-item-meta">${escapeHtml(item.color)} · Size <span class="font-mono">${escapeHtml(item.size)}</span> · ${escapeHtml(formatEgp(item.unitPrice))}</p>
+          </div>
+        </div>
+
+        <div class="cart-item-controls">
+          <div class="qty-stepper qty-stepper--sm">
+            <button type="button" data-checkout-dec="${escapeHtml(item.key)}" class="qty-btn" aria-label="Decrease quantity of ${escapeHtml(item.model)}">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14"></path>
+              </svg>
+            </button>
+            <span class="qty-value">${item.quantity}</span>
+            <button type="button" data-checkout-inc="${escapeHtml(item.key)}" class="qty-btn" aria-label="Increase quantity of ${escapeHtml(item.model)}">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14"></path>
+                <path d="M12 5v14"></path>
+              </svg>
+            </button>
+          </div>
+
+          <span class="cart-item-subtotal">${escapeHtml(formatEgp(item.unitPrice * item.quantity))}</span>
+
+          <button type="button" data-checkout-remove="${escapeHtml(item.key)}" class="cart-remove-btn" aria-label="Remove ${escapeHtml(item.model)}">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 6h18"></path>
+              <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path>
+              <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+    `
+    )
+    .join('');
+
+  listEl.querySelectorAll('[data-checkout-dec]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      updateCartItemQty(btn.getAttribute('data-checkout-dec'), -1);
+    });
+  });
+  listEl.querySelectorAll('[data-checkout-inc]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      updateCartItemQty(btn.getAttribute('data-checkout-inc'), 1);
+    });
+  });
+  listEl.querySelectorAll('[data-checkout-remove]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      removeCartItem(btn.getAttribute('data-checkout-remove'));
+    });
+  });
+}
+
 function renderOrderCalculator() {
-  const product = getSelectedProduct();
-  const colorObj = getActiveColorOption(product, state.orderForm.color);
-  const { quantity, size, governorate } = state.orderForm;
-  const { flatShippingFeeEgp, freeShippingMinQty } = state.shippingConfig;
+  const product = getBuilderProduct();
+  const colorObj = getActiveColorOption(product, state.itemBuilder.color);
+  const { quantity: builderQty, size: builderSize } = state.itemBuilder;
+  const { governorate } = state.orderForm;
+  const paymentMethodObj = getPaymentMethodInfo(state.orderForm.paymentMethod);
 
-  const unitPrice = product.priceEgp;
-  const subtotal = unitPrice * quantity;
-  const qualifiesFree = quantity >= freeShippingMinQty;
-  const shippingFee = qualifiesFree ? 0 : flatShippingFeeEgp;
-  const totalPayable = subtotal + shippingFee;
+  const metrics = getCartMetrics();
 
+  // Sync Item Builder Controls
   const modelSelect = document.getElementById('order-model');
   if (modelSelect) modelSelect.value = product.id;
 
@@ -512,45 +937,68 @@ function renderOrderCalculator() {
   if (govSelect) govSelect.value = governorate;
 
   document.querySelectorAll('#order-size-group .size-choice-btn').forEach((btn) => {
-    btn.classList.toggle('is-active', btn.getAttribute('data-size') === size);
+    btn.classList.toggle('is-active', btn.getAttribute('data-size') === builderSize);
   });
 
   const qtyDisplay = document.getElementById('order-qty-display');
-  if (qtyDisplay) qtyDisplay.textContent = String(quantity);
+  if (qtyDisplay) qtyDisplay.textContent = String(builderQty);
+
+  const addItemLabel = document.getElementById('checkout-add-item-label');
+  if (addItemLabel) {
+    addItemLabel.textContent = `Add to Cart · ${formatEgp(product.priceEgp * builderQty)}`;
+  }
 
   const thresholdNote = document.getElementById('shipping-threshold-note');
   if (thresholdNote) {
-    thresholdNote.textContent = qualifiesFree
-      ? 'Complimentary shipping unlocked'
-      : `Order ${freeShippingMinQty}+ hoodies for free shipping`;
+    if (metrics.totalQuantity === 0) {
+      thresholdNote.textContent = `Order ${metrics.freeShippingMinQty}+ hoodies for free shipping`;
+    } else if (metrics.qualifiesFree) {
+      thresholdNote.textContent = 'Complimentary shipping unlocked';
+    } else {
+      const remaining = metrics.freeShippingMinQty - metrics.totalQuantity;
+      thresholdNote.textContent = `Add ${remaining} more hoodie${remaining === 1 ? '' : 's'} for free shipping`;
+    }
   }
 
-  const thumb = document.getElementById('summary-thumb');
-  if (thumb) {
-    thumb.src = colorObj.imageUrl;
-    thumb.alt = `${product.name} in ${colorObj.name}`;
-  }
-
-  const summaryModelName = document.getElementById('summary-model-name');
-  if (summaryModelName) summaryModelName.textContent = product.name;
-
-  const summaryVariant = document.getElementById('summary-variant');
-  if (summaryVariant) {
-    summaryVariant.innerHTML = `${escapeHtml(colorObj.name)} · Size <span class="font-mono" style="color: #fff; font-weight: 600;">${escapeHtml(size)}</span>`;
-  }
-
-  const summaryUnitEach = document.getElementById('summary-unit-each');
-  if (summaryUnitEach) {
-    summaryUnitEach.textContent = `${formatEgp(unitPrice)} each`;
+  // Sync Summary Cart Items
+  const summaryItemsEl = document.getElementById('summary-cart-items');
+  if (summaryItemsEl) {
+    if (state.cart.length === 0) {
+      summaryItemsEl.innerHTML = `
+        <div class="summary-cart-empty">
+          Your cart is empty. Add hoodies using the collection cards or the builder on the left.
+        </div>
+      `;
+    } else {
+      summaryItemsEl.innerHTML = state.cart
+        .map(
+          (item) => `
+          <div class="summary-cart-row">
+            <img
+              src="${escapeHtml(item.imageUrl)}"
+              alt="${escapeHtml(item.model)}"
+              referrerpolicy="no-referrer"
+              class="summary-cart-thumb"
+            />
+            <div class="summary-cart-meta">
+              <p class="summary-cart-name">${escapeHtml(item.model)}</p>
+              <p class="summary-cart-sub">${escapeHtml(item.color)} · Size <span class="font-mono">${escapeHtml(item.size)}</span> × ${item.quantity}</p>
+            </div>
+            <span class="summary-cart-price">${escapeHtml(formatEgp(item.unitPrice * item.quantity))}</span>
+          </div>
+        `
+        )
+        .join('');
+    }
   }
 
   const summaryQtyLabel = document.getElementById('summary-qty-label');
   if (summaryQtyLabel) {
-    summaryQtyLabel.textContent = `Unit Price × ${quantity}`;
+    summaryQtyLabel.textContent = `Cart Subtotal (${metrics.totalQuantity} ${metrics.totalQuantity === 1 ? 'pc' : 'pcs'})`;
   }
 
   const summarySubtotal = document.getElementById('summary-subtotal');
-  if (summarySubtotal) summarySubtotal.textContent = formatEgp(subtotal);
+  if (summarySubtotal) summarySubtotal.textContent = formatEgp(metrics.subtotalAmount);
 
   const summaryShippingLabel = document.getElementById('summary-shipping-label');
   if (summaryShippingLabel) {
@@ -560,11 +1008,23 @@ function renderOrderCalculator() {
   const summaryShippingAmount = document.getElementById('summary-shipping-amount');
   if (summaryShippingAmount) {
     summaryShippingAmount.textContent =
-      shippingFee === 0 ? 'FREE' : formatEgp(shippingFee);
+      metrics.totalQuantity === 0
+        ? formatEgp(metrics.flatShippingFeeEgp)
+        : metrics.shippingFee === 0
+          ? 'FREE'
+          : formatEgp(metrics.shippingFee);
+  }
+
+  const summaryPaymentEl = document.getElementById('summary-payment-method');
+  if (summaryPaymentEl) summaryPaymentEl.textContent = paymentMethodObj.label;
+
+  const summaryPaymentNoteEl = document.getElementById('summary-payment-note');
+  if (summaryPaymentNoteEl) {
+    summaryPaymentNoteEl.textContent = paymentMethodObj.instructions;
   }
 
   const summaryTotal = document.getElementById('summary-total-amount');
-  if (summaryTotal) summaryTotal.textContent = formatEgp(totalPayable);
+  if (summaryTotal) summaryTotal.textContent = formatEgp(metrics.totalAmount);
 
   const submitBtn = document.getElementById('order-submit-btn');
   const submitSpinner = document.getElementById('order-submit-spinner');
@@ -574,8 +1034,10 @@ function renderOrderCalculator() {
   if (submitSpinner) submitSpinner.hidden = !state.submitting;
   if (submitText) {
     submitText.textContent = state.submitting
-      ? 'Confirming Booking...'
-      : `Confirm Order Booking · ${formatEgp(totalPayable)}`;
+      ? 'Confirming Order...'
+      : metrics.totalQuantity === 0
+        ? 'Add Hoodie to Checkout'
+        : `Confirm Order · ${formatEgp(metrics.totalAmount)}`;
   }
 }
 
@@ -585,10 +1047,11 @@ function renderValidationErrors() {
     ['phone', 'order-phone', 'err-phone'],
     ['governorate', 'order-governorate', 'err-governorate'],
     ['address', 'order-address', 'err-address'],
+    ['cart', null, 'err-cart'],
   ];
 
   map.forEach(([key, inputId, errId]) => {
-    const input = document.getElementById(inputId);
+    const input = inputId ? document.getElementById(inputId) : null;
     const errEl = document.getElementById(errId);
     const msg = state.errors[key];
     if (input) input.classList.toggle('is-invalid', Boolean(msg));
@@ -604,6 +1067,9 @@ function renderValidationErrors() {
 
 function validateOrderForm() {
   const nextErrors = {};
+  if (state.cart.length === 0) {
+    nextErrors.cart = 'Please add at least one hoodie to your cart before confirming your order.';
+  }
   if (state.orderForm.fullName.trim().length < 2) {
     nextErrors.fullName = 'Please enter your full name (at least 2 characters).';
   }
@@ -638,6 +1104,26 @@ function renderReceiptView() {
 
   formEl.hidden = true;
   receiptEl.hidden = false;
+
+  const paymentMethodObj = getPaymentMethodInfo(r.paymentMethod);
+  const whatsappUrl = buildWhatsAppOrderUrl(r);
+
+  const itemsRowsHtml = (r.items || [])
+    .map(
+      (item) => `
+      <div class="receipt-item-row">
+        <span>
+          <strong style="color: var(--ink);">${escapeHtml(item.model)}</strong>
+          (${escapeHtml(item.color)}, Size <span class="font-mono">${escapeHtml(item.size)}</span>) × ${item.quantity}
+        </span>
+        <span class="font-mono tabular-nums" style="font-weight: 600; color: var(--ink);">
+          ${escapeHtml(formatEgp(item.lineTotal ?? item.unitPrice * item.quantity))}
+        </span>
+      </div>
+    `
+    )
+    .join('');
+
   receiptEl.innerHTML = `
     <div class="receipt-header">
       <div class="receipt-badge-icon">
@@ -650,9 +1136,9 @@ function renderReceiptView() {
         <p class="receipt-kicker">Booking Received · ${escapeHtml(r.status)}</p>
         <h3 class="receipt-title">Order #${escapeHtml(r.orderId)} Confirmed</h3>
         <p class="receipt-sub">
-          We will send a quick WhatsApp message to
+          We will message
           <span class="font-mono" style="font-weight: 500; color: var(--ink);">${escapeHtml(r.phone)}</span>
-          to confirm sizing before dispatch.
+          on WhatsApp to confirm your sizing, delivery timing, and payment details.
         </p>
       </div>
     </div>
@@ -671,12 +1157,12 @@ function renderReceiptView() {
         <dd>${escapeHtml(r.address)}</dd>
       </div>
       <div>
-        <dt>Hoodie Selection</dt>
-        <dd>${escapeHtml(r.model)} (${escapeHtml(r.color)})</dd>
+        <dt>Payment Method</dt>
+        <dd>${escapeHtml(r.paymentMethod)}</dd>
       </div>
       <div>
-        <dt>Size &amp; Quantity</dt>
-        <dd class="font-mono tabular-nums">Size ${escapeHtml(r.size)} × ${r.quantity}</dd>
+        <dt>Total Pieces</dt>
+        <dd class="font-mono tabular-nums">${r.totalQuantity} ${r.totalQuantity === 1 ? 'hoodie' : 'hoodies'}</dd>
       </div>
       ${
         r.notes
@@ -685,10 +1171,19 @@ function renderReceiptView() {
       }
     </dl>
 
+    <div class="receipt-items-box">
+      <p class="receipt-items-heading">Ordered Items</p>
+      ${itemsRowsHtml}
+    </div>
+
+    <div class="receipt-payment-note">
+      <strong>${escapeHtml(paymentMethodObj.label)}:</strong> ${escapeHtml(paymentMethodObj.instructions)}
+    </div>
+
     <div class="receipt-totals">
       <div class="receipt-total-row">
-        <span>Subtotal (${r.quantity} × ${escapeHtml(formatEgp(r.unitPrice))})</span>
-        <span class="font-mono tabular-nums" style="color: var(--ink);">${escapeHtml(formatEgp(r.unitPrice * r.quantity))}</span>
+        <span>Cart Subtotal (${r.totalQuantity} pcs)</span>
+        <span class="font-mono tabular-nums" style="color: var(--ink);">${escapeHtml(formatEgp(r.subtotalAmount))}</span>
       </div>
       <div class="receipt-total-row">
         <span>Flat Shipping Fee</span>
@@ -697,25 +1192,37 @@ function renderReceiptView() {
         </span>
       </div>
       <div class="receipt-total-grand">
-        <span>Total Cash on Delivery</span>
+        <span>Estimated Total (${escapeHtml(paymentMethodObj.shortLabel)})</span>
         <span class="font-mono tabular-nums">${escapeHtml(formatEgp(r.totalAmount))}</span>
       </div>
     </div>
 
-    <div class="receipt-actions">
-      <button type="button" id="receipt-new-order-btn" class="btn btn-gold" style="padding: 12px 20px; min-height: 44px; font-size: 14px;">
-        Book Another Hoodie
+    <div class="receipt-actions" style="flex-wrap: wrap;">
+      <a href="${escapeHtml(whatsappUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-whatsapp" style="padding: 12px 20px; min-height: 44px; font-size: 14px; flex: 1 1 200px;">
+        Send Order on WhatsApp
+      </a>
+      <button type="button" id="receipt-copy-wa-btn" class="btn btn-secondary-light" style="padding: 12px 18px; min-height: 44px; font-size: 14px;">
+        Copy Details
       </button>
-      <button type="button" id="receipt-print-btn" class="btn btn-secondary-light" style="padding: 12px 20px; min-height: 44px; font-size: 14px;">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path>
-          <path d="M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6"></path>
-          <rect x="6" y="14" width="12" height="8" rx="1"></rect>
-        </svg>
-        <span>Print Receipt</span>
+      <button type="button" id="receipt-print-btn" class="btn btn-secondary-light" style="padding: 12px 18px; min-height: 44px; font-size: 14px;">
+        Print Receipt
+      </button>
+      <button type="button" id="receipt-new-order-btn" class="btn btn-gold" style="padding: 12px 20px; min-height: 44px; font-size: 14px; flex: 1 1 180px;">
+        Start New Order
       </button>
     </div>
   `;
+
+  document
+    .getElementById('receipt-copy-wa-btn')
+    ?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(buildWhatsAppOrderMessage(r));
+        showToast('Order summary copied for WhatsApp.');
+      } catch {
+        showToast('Use the Send Order on WhatsApp button above.');
+      }
+    });
 
   document
     .getElementById('receipt-new-order-btn')
@@ -726,7 +1233,6 @@ function renderReceiptView() {
       state.orderForm.phone = '';
       state.orderForm.address = '';
       state.orderForm.notes = '';
-      state.orderForm.quantity = 1;
 
       ['order-full-name', 'order-phone', 'order-address', 'order-notes'].forEach(
         (id) => {
@@ -737,36 +1243,13 @@ function renderReceiptView() {
 
       renderReceiptView();
       renderValidationErrors();
+      renderCheckoutCart();
       renderOrderCalculator();
     });
 
   document
     .getElementById('receipt-print-btn')
     ?.addEventListener('click', () => window.print());
-}
-
-function prefillOrderAndScroll(modelId, color, size) {
-  const product = HOODIE_MODELS.find((m) => m.id === modelId);
-  if (!product) return;
-
-  state.confirmedReceipt = null;
-  state.orderForm.modelId = product.id;
-  state.orderForm.color = color || state.activeCardColors[product.id] || product.primaryColor;
-  if (size) {
-    state.orderForm.size = size;
-  }
-
-  renderReceiptView();
-  syncOrderColorOptions();
-  renderOrderCalculator();
-  closeQuickView();
-
-  window.setTimeout(() => {
-    scrollToSection('order-booking');
-    showToast(
-      `Selected ${product.name} (${state.orderForm.color}, Size ${state.orderForm.size})`
-    );
-  }, 50);
 }
 
 /* ---------------- Store Admin Drawer ---------------- */
@@ -810,7 +1293,7 @@ function closeAdminDrawer() {
   state.admin.isOpen = false;
   const drawer = document.getElementById('admin-drawer');
   if (drawer) drawer.hidden = true;
-  if (!state.quickView.isOpen) {
+  if (!state.quickView.isOpen && !state.cartDrawerOpen) {
     document.body.style.overflow = '';
   }
   if (window.location.hash === '#admin' && window.history?.replaceState) {
@@ -924,13 +1407,27 @@ function renderAdminDrawer() {
                     minute: '2-digit',
                   })
                 : '';
+              const itemsListHtml = (order.items || [])
+                .map(
+                  (it) =>
+                    `<div style="display: flex; justify-content: space-between; gap: 8px;">
+                      <span><strong style="color: var(--ink);">${escapeHtml(it.model)}</strong> (${escapeHtml(it.color)}, Size ${escapeHtml(it.size)}) × ${it.quantity}</span>
+                      <span class="font-mono tabular-nums" style="color: var(--ink); font-weight: 600;">${escapeHtml(formatEgp(it.lineTotal ?? it.unitPrice * it.quantity))}</span>
+                    </div>`
+                )
+                .join('');
+              const waCustomerUrl = buildWhatsAppOrderUrl(order, order.phone);
+
               return `
               <div class="admin-order-card">
                 <div class="admin-order-top">
                   <div>
-                    <p class="font-mono" style="font-size: 12px; font-weight: 600; color: var(--teal-dark);">
-                      ${escapeHtml(order.orderId)}${formattedDate ? ` <span style="color: var(--slate); font-weight: 400;">· ${escapeHtml(formattedDate)}</span>` : ''}
-                    </p>
+                    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 4px;">
+                      <p class="font-mono" style="font-size: 12px; font-weight: 600; color: var(--teal-dark);">
+                        ${escapeHtml(order.orderId)}${formattedDate ? ` <span style="color: var(--slate); font-weight: 400;">· ${escapeHtml(formattedDate)}</span>` : ''}
+                      </p>
+                      <span class="admin-payment-badge">${escapeHtml(order.paymentMethod || 'Cash on Delivery (COD)')}</span>
+                    </div>
                     <p style="font-size: 14px; font-weight: 600; color: var(--ink);">
                       ${escapeHtml(order.customerName)} · <span class="font-mono">${escapeHtml(order.phone)}</span>
                     </p>
@@ -940,8 +1437,9 @@ function renderAdminDrawer() {
                   </span>
                 </div>
 
-                <div style="font-size: 12px; color: var(--slate); display: flex; flex-direction: column; gap: 4px;">
-                  <p><strong style="color: var(--ink);">${escapeHtml(order.model)}</strong> (${escapeHtml(order.color)}, Size ${escapeHtml(order.size)}, Qty ${order.quantity})</p>
+                <div style="font-size: 12px; color: var(--slate); display: flex; flex-direction: column; gap: 6px;">
+                  <div class="admin-items-list">${itemsListHtml}</div>
+                  <p>Subtotal: <span class="font-mono">${escapeHtml(formatEgp(order.subtotalAmount))}</span> · Shipping: <span class="font-mono">${order.shippingFee === 0 ? 'FREE' : escapeHtml(formatEgp(order.shippingFee))}</span> · Pieces: <span class="font-mono">${order.totalQuantity}</span></p>
                   <p>${escapeHtml(order.governorate)} — ${escapeHtml(order.address)}</p>
                   ${order.notes ? `<p>Notes: ${escapeHtml(order.notes)}</p>` : ''}
                 </div>
@@ -954,14 +1452,19 @@ function renderAdminDrawer() {
                     ).join('')}
                   </select>
 
-                  <button type="button" data-delete-order="${escapeHtml(order.id)}" aria-label="Delete ${escapeHtml(order.orderId)}" class="btn-delete">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M3 6h18"></path>
-                      <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path>
-                      <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path>
-                    </svg>
-                    <span>Delete</span>
-                  </button>
+                  <div class="admin-action-buttons">
+                    <a href="${escapeHtml(waCustomerUrl)}" target="_blank" rel="noopener noreferrer" class="btn-whatsapp-sm">
+                      WhatsApp Customer
+                    </a>
+                    <button type="button" data-delete-order="${escapeHtml(order.id)}" aria-label="Delete ${escapeHtml(order.orderId)}" class="btn-delete">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 6h18"></path>
+                        <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path>
+                        <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path>
+                      </svg>
+                      <span>Delete</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             `;
@@ -1028,7 +1531,7 @@ function renderAdminDrawer() {
     ?.addEventListener('click', () => void loadAdminOrders());
   document
     .getElementById('admin-signout-btn')
-    ?.addEventListener('click', () => void logOut());
+    ?.addEventListener('click', () => void logOut().catch(() => {}));
 
   document
     .getElementById('admin-status-filter')
@@ -1051,6 +1554,7 @@ function renderAdminDrawer() {
         const updated = await saveShippingConfig(fee, minQty);
         state.shippingConfig = updated;
         renderOrderCalculator();
+        if (state.cartDrawerOpen) renderCartDrawer();
         showToast('Shipping settings updated');
       } catch (err) {
         state.admin.errorMessage =
@@ -1102,6 +1606,10 @@ function init() {
   const yearEl = document.getElementById('footer-year');
   if (yearEl) yearEl.textContent = String(new Date().getFullYear());
 
+  // Load persisted cart items
+  state.cart = loadCartItems();
+  state.addItemPanelOpen = state.cart.length === 0;
+
   // Hero Image Fallback
   const heroImg = document.getElementById('hero-campaign-img');
   const heroFallback = document.getElementById('hero-media-fallback');
@@ -1133,7 +1641,17 @@ function init() {
     link.addEventListener('click', () => setMobileNavOpen(false));
   });
 
-  // Navigation CTAs
+  // Header & Hero CTAs
+  document
+    .getElementById('open-cart-btn')
+    ?.addEventListener('click', openCartDrawer);
+  document
+    .getElementById('cart-close-btn')
+    ?.addEventListener('click', closeCartDrawer);
+  document.getElementById('cart-drawer')?.addEventListener('click', (e) => {
+    if (e.target.id === 'cart-drawer') closeCartDrawer();
+  });
+
   document
     .getElementById('nav-book-btn')
     ?.addEventListener('click', () => scrollToSection('order-booking'));
@@ -1178,8 +1696,15 @@ function init() {
       }
     } else if (action === 'quick-view') {
       openQuickView(modelId);
-    } else if (action === 'select-order') {
-      prefillOrderAndScroll(modelId, state.activeCardColors[modelId]);
+    } else if (action === 'add-to-cart') {
+      const product = HOODIE_MODELS.find((m) => m.id === modelId);
+      if (!product) return;
+      const chosenColor = state.activeCardColors[modelId] || product.primaryColor;
+      const chosenSize = state.itemBuilder.size || 'L';
+      if (addItemToCart(modelId, chosenColor, chosenSize, 1)) {
+        showToast(`Added ${product.name} (${chosenColor}, ${chosenSize}) to cart`);
+        openCartDrawer();
+      }
     }
   });
 
@@ -1219,6 +1744,16 @@ function init() {
       renderQuickViewModal();
     });
 
+  document.getElementById('modal-qty-dec')?.addEventListener('click', () => {
+    state.quickView.quantity = Math.max(1, state.quickView.quantity - 1);
+    renderQuickViewModal();
+  });
+
+  document.getElementById('modal-qty-inc')?.addEventListener('click', () => {
+    state.quickView.quantity = Math.min(10, state.quickView.quantity + 1);
+    renderQuickViewModal();
+  });
+
   document
     .getElementById('modal-size-tbody')
     ?.addEventListener('click', (e) => {
@@ -1232,11 +1767,12 @@ function init() {
     .getElementById('modal-select-order-btn')
     ?.addEventListener('click', () => {
       if (!state.quickView.product) return;
-      prefillOrderAndScroll(
-        state.quickView.product.id,
-        state.quickView.color,
-        state.quickView.size
-      );
+      const { product, color, size, quantity } = state.quickView;
+      if (addItemToCart(product.id, color, size, quantity)) {
+        closeQuickView();
+        showToast(`Added ${quantity} × ${product.name} (${color}, ${size}) to cart`);
+        openCartDrawer();
+      }
     });
 
   // Fit Calculator Listeners
@@ -1258,35 +1794,42 @@ function init() {
   });
 
   document.getElementById('fit-apply-btn')?.addEventListener('click', () => {
-    state.confirmedReceipt = null;
-    state.orderForm.size = state.fit.recommendedSize;
-    renderReceiptView();
+    state.itemBuilder.size = state.fit.recommendedSize;
+    state.addItemPanelOpen = true;
+    renderCheckoutCart();
     renderOrderCalculator();
     scrollToSection('order-booking');
-    showToast(`Applied recommended Size ${state.fit.recommendedSize} to your order`);
+    showToast(`Applied Size ${state.fit.recommendedSize} to the hoodie builder`);
   });
 
-  // Order Booking Form Listeners
+  // Checkout Multi-Item Builder & Payment Listeners
   populateOrderSelects();
   syncOrderColorOptions();
+
+  document
+    .getElementById('toggle-add-item-btn')
+    ?.addEventListener('click', () => {
+      state.addItemPanelOpen = !state.addItemPanelOpen;
+      renderCheckoutCart();
+    });
 
   document.getElementById('order-model')?.addEventListener('change', (e) => {
     const nextModel = e.target.value;
     const nextProduct = HOODIE_MODELS.find((m) => m.id === nextModel);
     if (!nextProduct) return;
     const keepsColor = nextProduct.colors.some(
-      (c) => c.name === state.orderForm.color
+      (c) => c.name === state.itemBuilder.color
     );
-    state.orderForm.modelId = nextProduct.id;
-    state.orderForm.color = keepsColor
-      ? state.orderForm.color
+    state.itemBuilder.modelId = nextProduct.id;
+    state.itemBuilder.color = keepsColor
+      ? state.itemBuilder.color
       : nextProduct.primaryColor;
     syncOrderColorOptions();
     renderOrderCalculator();
   });
 
   document.getElementById('order-color')?.addEventListener('change', (e) => {
-    state.orderForm.color = e.target.value;
+    state.itemBuilder.color = e.target.value;
     renderOrderCalculator();
   });
 
@@ -1295,19 +1838,46 @@ function init() {
     ?.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-size]');
       if (!btn) return;
-      state.orderForm.size = btn.getAttribute('data-size') || 'L';
+      state.itemBuilder.size = btn.getAttribute('data-size') || 'L';
       renderOrderCalculator();
     });
 
   document.getElementById('qty-dec-btn')?.addEventListener('click', () => {
-    state.orderForm.quantity = Math.max(1, state.orderForm.quantity - 1);
+    state.itemBuilder.quantity = Math.max(1, state.itemBuilder.quantity - 1);
     renderOrderCalculator();
   });
 
   document.getElementById('qty-inc-btn')?.addEventListener('click', () => {
-    state.orderForm.quantity = Math.min(10, state.orderForm.quantity + 1);
+    state.itemBuilder.quantity = Math.min(10, state.itemBuilder.quantity + 1);
     renderOrderCalculator();
   });
+
+  document
+    .getElementById('checkout-add-item-btn')
+    ?.addEventListener('click', () => {
+      const { modelId, color, size, quantity } = state.itemBuilder;
+      const product = getBuilderProduct();
+      if (addItemToCart(modelId, color, size, quantity)) {
+        state.itemBuilder.quantity = 1;
+        state.addItemPanelOpen = false;
+        renderCheckoutCart();
+        renderOrderCalculator();
+        showToast(`Added ${quantity} × ${product.name} (${color}, ${size}) to cart`);
+      }
+    });
+
+  document
+    .getElementById('order-payment-group')
+    ?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-payment-method]');
+      if (!btn) return;
+      const nextMethod = btn.getAttribute('data-payment-method');
+      if (nextMethod) {
+        state.orderForm.paymentMethod = nextMethod;
+        renderPaymentMethods();
+        renderOrderCalculator();
+      }
+    });
 
   document
     .getElementById('order-full-name')
@@ -1350,21 +1920,17 @@ function init() {
     state.orderForm.notes = e.target.value;
   });
 
-  // Restore any interrupted offline booking draft
+  // Restore any interrupted offline delivery draft
   const draft = loadPendingOrderDraft();
   if (draft) {
-    if (draft.modelId && HOODIE_MODELS.some((m) => m.id === draft.modelId)) {
-      state.orderForm.modelId = draft.modelId;
-    }
-    if (draft.color) state.orderForm.color = String(draft.color);
-    if (draft.size && ['M', 'L', 'XL', 'XXL'].includes(draft.size)) {
-      state.orderForm.size = draft.size;
-    }
-    if (draft.quantity) {
-      state.orderForm.quantity = Math.max(1, Math.min(10, Number(draft.quantity) || 1));
-    }
     if (draft.governorate && EGYPT_GOVERNORATES.includes(draft.governorate)) {
       state.orderForm.governorate = draft.governorate;
+    }
+    if (
+      draft.paymentMethod &&
+      PAYMENT_METHODS.some((m) => m.id === draft.paymentMethod)
+    ) {
+      state.orderForm.paymentMethod = draft.paymentMethod;
     }
     state.orderForm.fullName = String(draft.fullName || '');
     state.orderForm.phone = String(draft.phone || '');
@@ -1377,9 +1943,9 @@ function init() {
     };
     setFieldValue('order-full-name', state.orderForm.fullName);
     setFieldValue('order-phone', state.orderForm.phone);
+    setFieldValue('order-governorate', state.orderForm.governorate);
     setFieldValue('order-address', state.orderForm.address);
     setFieldValue('order-notes', state.orderForm.notes);
-    syncOrderColorOptions();
   }
 
   document.getElementById('order-retry-btn')?.addEventListener('click', () => {
@@ -1399,16 +1965,26 @@ function init() {
       if (submitErrEl) submitErrEl.hidden = true;
       if (retryBtnEl) retryBtnEl.hidden = true;
 
-      if (!validateOrderForm()) return;
+      if (!validateOrderForm()) {
+        if (state.errors.cart) {
+          scrollToSection('order-booking');
+        }
+        return;
+      }
 
       state.submitting = true;
       renderOrderCalculator();
       try {
         const receipt = await submitOrderBooking(
           state.orderForm,
+          state.cart,
           state.shippingConfig
         );
+        state.cart = [];
+        state.addItemPanelOpen = true;
         state.confirmedReceipt = receipt;
+        renderHeaderCartBadge();
+        renderCheckoutCart();
         renderReceiptView();
         scrollToSection('order-booking');
       } catch (err) {
@@ -1454,6 +2030,7 @@ function init() {
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (state.quickView.isOpen) closeQuickView();
+      if (state.cartDrawerOpen) closeCartDrawer();
       if (state.admin.isOpen) closeAdminDrawer();
     }
   });
@@ -1461,6 +2038,9 @@ function init() {
   // Initial Renders
   renderProductGrid();
   renderSizeGuide();
+  renderHeaderCartBadge();
+  renderCheckoutCart();
+  renderPaymentMethods();
   renderOrderCalculator();
   renderReceiptView();
 
@@ -1485,6 +2065,7 @@ function init() {
     .then((config) => {
       state.shippingConfig = config;
       renderOrderCalculator();
+      if (state.cartDrawerOpen) renderCartDrawer();
       if (state.admin.isOpen) renderAdminDrawer();
     })
     .catch(() => {});

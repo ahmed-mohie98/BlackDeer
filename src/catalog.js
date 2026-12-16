@@ -21,12 +21,12 @@ export const HOODIE_MODELS = [
   {
     id: 'olive-heavyweight',
     name: 'Olive Green Heavyweight Hoodie',
-    fabricSpec: '480 GSM Brushed Fleece · 100% Combed Cotton',
+    fabricSpec: 'Warm Brushed Winter Fleece · Combed Cotton',
     shortDescription:
       'Structured double-layered hood, reinforced kangaroo pocket, and dense wind-blocking ribbing built for crisp winter evenings.',
     priceEgp: 1350,
     availability: 'In Stock',
-    shippingNote: 'Ships in 24–48h across Egypt',
+    shippingNote: 'Delivery across Egypt',
     primaryColor: 'Olive Green',
     imageUrl: COLOR_IMAGES['Olive Green'],
     colors: [
@@ -39,12 +39,12 @@ export const HOODIE_MODELS = [
   {
     id: 'classic-black',
     name: 'Classic Black Hoodie',
-    fabricSpec: '480 GSM Brushed Fleece · Pre-Shrunk Finish',
+    fabricSpec: 'Warm Brushed Winter Fleece · Pre-Shrunk Finish',
     shortDescription:
       'Deep matte reactive-dyed black cotton that retains richness wash after wash, paired with heavy-gauge 2x2 ribbed cuffs.',
     priceEgp: 1290,
     availability: 'In Stock',
-    shippingNote: 'Ships in 24–48h across Egypt',
+    shippingNote: 'Delivery across Egypt',
     primaryColor: 'Classic Black',
     imageUrl: COLOR_IMAGES['Classic Black'],
     colors: [
@@ -57,12 +57,12 @@ export const HOODIE_MODELS = [
   {
     id: 'heather-gray',
     name: 'Heather Gray Hoodie',
-    fabricSpec: '460 GSM Melange Fleece · Cotton-Rich Blend',
+    fabricSpec: 'Melange Winter Fleece · Cotton-Rich Blend',
     shortDescription:
       'Timeless athletic melange knit with an ultra-soft brushed interior and tailored relaxed shoulder drape.',
     priceEgp: 1290,
     availability: 'Limited Batch',
-    shippingNote: 'Ships in 24–48h across Egypt',
+    shippingNote: 'Delivery across Egypt',
     primaryColor: 'Heather Gray',
     imageUrl: COLOR_IMAGES['Heather Gray'],
     colors: [
@@ -75,12 +75,12 @@ export const HOODIE_MODELS = [
   {
     id: 'off-white',
     name: 'Off-White Hoodie',
-    fabricSpec: '480 GSM Brushed Fleece · Enzyme Washed',
+    fabricSpec: 'Warm Brushed Winter Fleece · Enzyme Washed',
     shortDescription:
       'Warm alabaster cotton fleece with a clean minimal silhouette, zero loud chest graphics, and heavyweight metal-tipped cords.',
     priceEgp: 1350,
     availability: 'Limited Batch',
-    shippingNote: 'Ships in 24–48h across Egypt',
+    shippingNote: 'Delivery across Egypt',
     primaryColor: 'Off-White',
     imageUrl: COLOR_IMAGES['Off-White'],
     colors: [
@@ -89,6 +89,33 @@ export const HOODIE_MODELS = [
       { name: 'Olive Green', hex: COLOR_HEX['Olive Green'], imageUrl: COLOR_IMAGES['Olive Green'] },
     ],
     sizes: ['M', 'L', 'XL', 'XXL'],
+  },
+];
+
+export const PAYMENT_METHODS = [
+  {
+    id: 'Cash on Delivery (COD)',
+    label: 'Cash on Delivery (COD)',
+    shortLabel: 'Cash on Delivery',
+    description: 'Pay in cash when your order arrives.',
+    instructions:
+      'Pay in cash directly to the courier upon delivery after confirming your order on WhatsApp.',
+  },
+  {
+    id: 'InstaPay / Bank Transfer',
+    label: 'InstaPay / Bank Transfer',
+    shortLabel: 'InstaPay / Bank',
+    description: 'Fast transfer via InstaPay or bank account.',
+    instructions:
+      'After placing your order, our team will send our InstaPay handle and transfer details via WhatsApp to confirm payment before dispatch.',
+  },
+  {
+    id: 'Mobile Wallet',
+    label: 'Mobile Wallet',
+    shortLabel: 'Mobile Wallet',
+    description: 'Vodafone Cash, Orange Cash, or Etisalat Cash.',
+    instructions:
+      'After placing your order, we will share the verified Mobile Wallet number via WhatsApp so you can transfer and send a confirmation screenshot.',
   },
 ];
 

@@ -26,10 +26,13 @@ import {
   DEFAULT_SHIPPING_CONFIG,
   EGYPT_PHONE_REGEX,
   HOODIE_MODELS,
+  PAYMENT_METHODS,
+  formatEgp,
   normalizeEgyptianPhone,
 } from './catalog.js';
 
 const PENDING_ORDER_STORAGE_KEY = 'black_deer_pending_order_v1';
+const CART_STORAGE_KEY = 'black_deer_cart_v1';
 
 const env =
   typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : {};
@@ -76,6 +79,11 @@ const resolvedDatabaseId = readEnv(
 export const ADMIN_EMAIL = readEnv(
   'VITE_ADMIN_EMAIL',
   'moheya309@gmail.com'
+);
+
+export const STORE_WHATSAPP_NUMBER = readEnv(
+  'VITE_STORE_WHATSAPP_NUMBER',
+  ''
 );
 
 export const isFirebaseConfigured = Boolean(
@@ -217,6 +225,58 @@ if (typeof window !== 'undefined' && db) {
   void testConnection().catch(() => {});
 }
 
+export function saveCartItems(items) {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(CART_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadCartItems() {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(CART_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((entry) => {
+        const product = HOODIE_MODELS.find((m) => m.id === entry.modelId);
+        if (!product) return null;
+        const colorObj =
+          product.colors.find((c) => c.name === entry.color) || product.colors[0];
+        const size = ['M', 'L', 'XL', 'XXL'].includes(entry.size)
+          ? entry.size
+          : 'L';
+        const quantity = Math.max(1, Math.min(10, Math.round(Number(entry.quantity) || 1)));
+        return {
+          key: `${product.id}__${colorObj.name}__${size}`,
+          modelId: product.id,
+          model: product.name,
+          color: colorObj.name,
+          size,
+          quantity,
+          unitPrice: product.priceEgp,
+          imageUrl: colorObj.imageUrl,
+        };
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+export function clearCartItems() {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.removeItem(CART_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export function savePendingOrderDraft(form) {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
@@ -341,10 +401,58 @@ function generateDocId() {
   return `ord_${Date.now()}_${randomPart}`;
 }
 
-export async function submitOrderBooking(form, shippingConfig) {
-  const product = HOODIE_MODELS.find((m) => m.id === form.modelId);
-  if (!product) {
-    throw new Error('Selected hoodie model is unavailable.');
+export function buildWhatsAppOrderMessage(order) {
+  const items = Array.isArray(order.items) ? order.items : [];
+  const itemsLines = items
+    .map(
+      (item, index) =>
+        `${index + 1}. ${item.model} (${item.color}, Size ${item.size}) x${item.quantity} — ${formatEgp(item.lineTotal ?? item.unitPrice * item.quantity)}`
+    )
+    .join('\n');
+
+  const lines = [
+    `BLACK DEER Order Confirmation`,
+    `Order ID: ${order.orderId}`,
+    `Name: ${order.customerName}`,
+    `Phone: ${order.phone}`,
+    `Delivery: ${order.governorate} — ${order.address}`,
+    `Payment Method: ${order.paymentMethod || 'Cash on Delivery (COD)'}`,
+    ``,
+    `Items (${order.totalQuantity} pcs):`,
+    itemsLines,
+    ``,
+    `Subtotal: ${formatEgp(order.subtotalAmount)}`,
+    `Shipping: ${order.shippingFee === 0 ? 'FREE' : formatEgp(order.shippingFee)}`,
+    `Estimated Total: ${formatEgp(order.totalAmount)}`,
+  ];
+
+  if (order.notes) {
+    lines.push(`Notes: ${order.notes}`);
+  }
+
+  return lines.join('\n');
+}
+
+export function buildWhatsAppOrderUrl(order, recipientPhone = '') {
+  const cleanRecipient = normalizeEgyptianPhone(recipientPhone).replace(/^\+/, '');
+  let waNumber = cleanRecipient;
+  if (waNumber && waNumber.startsWith('01') && waNumber.length === 11) {
+    waNumber = `20${waNumber.slice(1)}`;
+  } else if (!waNumber && STORE_WHATSAPP_NUMBER) {
+    waNumber = normalizeEgyptianPhone(STORE_WHATSAPP_NUMBER).replace(/^\+/, '');
+  }
+
+  const encoded = encodeURIComponent(buildWhatsAppOrderMessage(order));
+  return waNumber ? `https://wa.me/${waNumber}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
+}
+
+export async function submitOrderBooking(form, cartItems, shippingConfig) {
+  if (!Array.isArray(cartItems) || cartItems.length === 0) {
+    throw new Error('Your cart is empty. Please add at least one hoodie before submitting.');
+  }
+
+  if (cartItems.length > 20) {
+    throw new Error('You can include up to 20 line items per order.');
   }
 
   const normalizedPhone = normalizeEgyptianPhone(form.phone);
@@ -352,17 +460,48 @@ export async function submitOrderBooking(form, shippingConfig) {
     throw new Error('Please enter a valid Egyptian mobile or WhatsApp number.');
   }
 
+  const paymentMethodObj =
+    PAYMENT_METHODS.find((m) => m.id === form.paymentMethod) || PAYMENT_METHODS[0];
+
+  const cleanItems = cartItems.map((entry) => {
+    const product = HOODIE_MODELS.find((m) => m.id === entry.modelId);
+    if (!product) {
+      throw new Error('One of the selected hoodie models is unavailable.');
+    }
+    const colorObj =
+      product.colors.find((c) => c.name === entry.color) || product.colors[0];
+    const size = ['M', 'L', 'XL', 'XXL'].includes(entry.size)
+      ? entry.size
+      : 'L';
+    const quantity = Math.max(1, Math.min(10, Math.round(Number(entry.quantity) || 1)));
+    const unitPrice = product.priceEgp;
+    return {
+      modelId: product.id,
+      model: product.name,
+      color: colorObj.name,
+      size,
+      quantity,
+      unitPrice,
+      lineTotal: unitPrice * quantity,
+    };
+  });
+
+  const totalQuantity = cleanItems.reduce((sum, item) => sum + item.quantity, 0);
+  if (totalQuantity < 1 || totalQuantity > 50) {
+    throw new Error('Total order quantity must be between 1 and 50 pieces.');
+  }
+
+  const subtotalAmount = cleanItems.reduce((sum, item) => sum + item.lineTotal, 0);
+  const shippingFee =
+    totalQuantity >= shippingConfig.freeShippingMinQty
+      ? 0
+      : shippingConfig.flatShippingFeeEgp;
+  const totalAmount = subtotalAmount + shippingFee;
+
   const cleanName = String(form.fullName || '').trim().slice(0, 100);
   const cleanGov = String(form.governorate || '').trim().slice(0, 60);
   const cleanAddress = String(form.address || '').trim().slice(0, 300);
   const cleanNotes = String(form.notes || '').trim().slice(0, 400);
-  const quantity = Math.max(1, Math.min(10, Math.round(Number(form.quantity))));
-  const unitPrice = product.priceEgp;
-  const shippingFee =
-    quantity >= shippingConfig.freeShippingMinQty
-      ? 0
-      : shippingConfig.flatShippingFeeEgp;
-  const totalAmount = unitPrice * quantity + shippingFee;
 
   if (!db || !isFirebaseConfigured) {
     savePendingOrderDraft(form);
@@ -383,12 +522,10 @@ export async function submitOrderBooking(form, shippingConfig) {
     phone: normalizedPhone,
     governorate: cleanGov,
     address: cleanAddress,
-    modelId: product.id,
-    model: product.name,
-    color: form.color,
-    size: form.size,
-    quantity,
-    unitPrice,
+    paymentMethod: paymentMethodObj.id,
+    items: cleanItems,
+    totalQuantity,
+    subtotalAmount,
     shippingFee,
     totalAmount,
     notes: cleanNotes,
@@ -406,6 +543,7 @@ export async function submitOrderBooking(form, shippingConfig) {
 
     await withTimeout(setDoc(doc(db, 'orders', orderDocId), payload), 12000);
     clearPendingOrderDraft();
+    clearCartItems();
 
     return {
       id: orderDocId,
@@ -414,12 +552,10 @@ export async function submitOrderBooking(form, shippingConfig) {
       phone: normalizedPhone,
       governorate: cleanGov,
       address: cleanAddress,
-      modelId: product.id,
-      model: product.name,
-      color: form.color,
-      size: form.size,
-      quantity,
-      unitPrice,
+      paymentMethod: paymentMethodObj.id,
+      items: cleanItems,
+      totalQuantity,
+      subtotalAmount,
       shippingFee,
       totalAmount,
       notes: cleanNotes,
@@ -430,7 +566,7 @@ export async function submitOrderBooking(form, shippingConfig) {
     if (isOfflineOrTimeoutError(error)) {
       savePendingOrderDraft(form);
       const offlineErr = new Error(
-        'Connection interrupted while sending your booking. Your details are saved locally—please check your connection and tap Retry Booking.'
+        'Connection interrupted while sending your order. Your cart and delivery details are saved locally—please check your connection and tap Retry Booking.'
       );
       offlineErr.isOffline = true;
       throw offlineErr;
@@ -450,6 +586,37 @@ export async function fetchAllOrders() {
     return snap.docs.map((d) => {
       const data = d.data();
       const createdAtTs = data.createdAt;
+      const hasMultiItems = Array.isArray(data.items) && data.items.length > 0;
+      const normalizedItems = hasMultiItems
+        ? data.items.map((item) => {
+            const qty = Number(item.quantity || 1);
+            const price = Number(item.unitPrice || 0);
+            return {
+              modelId: String(item.modelId || ''),
+              model: String(item.model || ''),
+              color: String(item.color || ''),
+              size: String(item.size || 'L'),
+              quantity: qty,
+              unitPrice: price,
+              lineTotal: Number(item.lineTotal ?? price * qty),
+            };
+          })
+        : [
+            {
+              modelId: String(data.modelId || ''),
+              model: String(data.model || ''),
+              color: String(data.color || ''),
+              size: String(data.size || 'L'),
+              quantity: Number(data.quantity || 1),
+              unitPrice: Number(data.unitPrice || 0),
+              lineTotal:
+                Number(data.unitPrice || 0) * Number(data.quantity || 1),
+            },
+          ];
+
+      const computedQty = normalizedItems.reduce((s, it) => s + it.quantity, 0);
+      const computedSubtotal = normalizedItems.reduce((s, it) => s + it.lineTotal, 0);
+
       return {
         id: d.id,
         orderId: String(data.orderId || d.id),
@@ -457,12 +624,10 @@ export async function fetchAllOrders() {
         phone: String(data.phone || ''),
         governorate: String(data.governorate || ''),
         address: String(data.address || ''),
-        modelId: data.modelId,
-        model: String(data.model || ''),
-        color: data.color,
-        size: data.size,
-        quantity: Number(data.quantity || 1),
-        unitPrice: Number(data.unitPrice || 0),
+        paymentMethod: String(data.paymentMethod || 'Cash on Delivery (COD)'),
+        items: normalizedItems,
+        totalQuantity: Number(data.totalQuantity || computedQty),
+        subtotalAmount: Number(data.subtotalAmount ?? computedSubtotal),
         shippingFee: Number(data.shippingFee || 0),
         totalAmount: Number(data.totalAmount || 0),
         notes: String(data.notes || ''),

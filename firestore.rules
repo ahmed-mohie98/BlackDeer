@@ -34,6 +34,43 @@ service cloud.firestore {
       );
     }
 
+    function isValidStockBySize(stock) {
+      return stock is map
+        && stock.keys().hasAll(['M', 'L', 'XL', 'XXL'])
+        && stock.keys().hasOnly(['M', 'L', 'XL', 'XXL'])
+        && stock.M is int && stock.M >= 0 && stock.M <= 9999
+        && stock.L is int && stock.L >= 0 && stock.L <= 9999
+        && stock.XL is int && stock.XL >= 0 && stock.XL <= 9999
+        && stock.XXL is int && stock.XXL >= 0 && stock.XXL <= 9999;
+    }
+
+    function isValidProductFields(data, productId) {
+      return data.keys().hasAll([
+          'id', 'name', 'description', 'fabricSpec', 'price',
+          'shippingNote', 'imageUrl', 'colors', 'active',
+          'availabilityStatus', 'stockBySize', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'description', 'fabricSpec', 'price',
+          'shippingNote', 'imageUrl', 'colors', 'active',
+          'availabilityStatus', 'stockBySize', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id) && data.id == productId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.description is string && data.description.size() <= 600
+        && data.fabricSpec is string && data.fabricSpec.size() <= 120
+        && data.price is number && data.price >= 100 && data.price <= 50000
+        && data.shippingNote is string && data.shippingNote.size() <= 100
+        && data.imageUrl is string && data.imageUrl.size() <= 500
+        && data.colors is list && data.colors.size() >= 1 && data.colors.size() <= 10
+        && data.colors[0] is string && data.colors[0].size() >= 2 && data.colors[0].size() <= 40
+        && data.active is bool
+        && data.availabilityStatus in ['In Stock', 'Limited Batch', 'Out of Stock']
+        && isValidStockBySize(data.stockBySize)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidCartItem(item) {
       return item is map
         && item.keys().hasAll([
@@ -42,12 +79,12 @@ service cloud.firestore {
         && item.keys().hasOnly([
           'modelId', 'model', 'color', 'size', 'quantity', 'unitPrice', 'lineTotal'
         ])
-        && item.modelId in ['olive-heavyweight', 'classic-black', 'heather-gray', 'off-white']
-        && item.model is string && item.model.size() >= 3 && item.model.size() <= 80
-        && item.color in ['Olive Green', 'Classic Black', 'Heather Gray', 'Off-White', 'Deep Navy']
+        && isValidId(item.modelId)
+        && item.model is string && item.model.size() >= 2 && item.model.size() <= 100
+        && item.color is string && item.color.size() >= 2 && item.color.size() <= 40
         && item.size in ['M', 'L', 'XL', 'XXL']
         && item.quantity is int && item.quantity >= 1 && item.quantity <= 10
-        && item.unitPrice is number && item.unitPrice >= 500 && item.unitPrice <= 5000
+        && item.unitPrice is number && item.unitPrice >= 100 && item.unitPrice <= 50000
         && item.lineTotal is number && item.lineTotal == (item.unitPrice * item.quantity);
     }
 
@@ -71,7 +108,7 @@ service cloud.firestore {
         && data.items is list && data.items.size() >= 1 && data.items.size() <= 20
         && isValidCartItem(data.items[0])
         && data.totalQuantity is int && data.totalQuantity >= 1 && data.totalQuantity <= 50
-        && data.subtotalAmount is number && data.subtotalAmount >= 500 && data.subtotalAmount <= 250000
+        && data.subtotalAmount is number && data.subtotalAmount >= 100 && data.subtotalAmount <= 500000
         && (data.items.size() == 1 ? data.subtotalAmount == data.items[0].lineTotal : data.subtotalAmount >= data.items[0].lineTotal)
         && data.shippingFee is number && data.shippingFee >= 0 && data.shippingFee <= 500
         && data.totalAmount is number && data.totalAmount == (data.subtotalAmount + data.shippingFee)
@@ -119,6 +156,24 @@ service cloud.firestore {
         && data.flatShippingFeeEgp is number && data.flatShippingFeeEgp >= 0 && data.flatShippingFeeEgp <= 500
         && data.freeShippingMinQty is int && data.freeShippingMinQty >= 1 && data.freeShippingMinQty <= 20
         && data.updatedAt is timestamp;
+    }
+
+    // Products catalog: public read for active items; verified admin read-all & write
+    match /products/{productId} {
+      allow get: if isValidId(productId) && (existing().active == true || isAdmin());
+      allow list: if existing().active == true || isAdmin();
+      allow create: if isAdmin()
+        && isValidId(productId)
+        && isValidProductFields(incoming(), productId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(productId)
+        && isValidProductFields(incoming(), productId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(productId);
     }
 
     // Orders collection: public order creation (multi-item cart + paymentMethod); admin-only PII read & fulfillment updates

@@ -20,15 +20,24 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 import firebaseConfigJson from '../firebase-applet-config.json';
 import {
+  DEFAULT_PRODUCTS,
   DEFAULT_SHIPPING_CONFIG,
   EGYPT_PHONE_REGEX,
-  HOODIE_MODELS,
+  HOODY_SIZES,
   PAYMENT_METHODS,
+  PRODUCT_AVAILABILITY_STATUSES,
   formatEgp,
+  getDefaultProducts,
+  getEffectiveAvailability,
   normalizeEgyptianPhone,
+  normalizeProduct,
+  normalizeStockBySize,
+  resolveColorSwatch,
+  slugifyProductId,
 } from './catalog.js';
 
 const PENDING_ORDER_STORAGE_KEY = 'black_deer_pending_order_v1';
@@ -191,7 +200,7 @@ function withTimeout(promise, timeoutMs = 12000) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       const timeoutErr = new Error(
-        'Order request timed out. Please check your internet connection and retry.'
+        'Request timed out. Please check your internet connection and retry.'
       );
       timeoutErr.code = 'deadline-exceeded';
       reject(timeoutErr);
@@ -225,6 +234,257 @@ if (typeof window !== 'undefined' && db) {
   void testConnection().catch(() => {});
 }
 
+/* ---------------- Products Catalog (Firestore + Fallback) ---------------- */
+const DEFAULT_ORDER_INDEX = Object.fromEntries(
+  DEFAULT_PRODUCTS.map((p, idx) => [p.id, idx])
+);
+
+function sortCatalogProducts(list) {
+  return [...list].sort((a, b) => {
+    const idxA = Object.prototype.hasOwnProperty.call(DEFAULT_ORDER_INDEX, a.id)
+      ? DEFAULT_ORDER_INDEX[a.id]
+      : 999;
+    const idxB = Object.prototype.hasOwnProperty.call(DEFAULT_ORDER_INDEX, b.id)
+      ? DEFAULT_ORDER_INDEX[b.id]
+      : 999;
+    if (idxA !== idxB) return idxA - idxB;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+function buildProductPayloadForWrite(rawInput, productId, includeCreatedAt) {
+  const normalized = normalizeProduct(rawInput, productId);
+  if (normalized.name.length < 2) {
+    throw new Error('Product name must be at least 2 characters long.');
+  }
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(normalized.id)) {
+    throw new Error('Product ID may only contain letters, numbers, hyphens, and underscores.');
+  }
+
+  const payload = {
+    name: normalized.name,
+    description: normalized.description,
+    fabricSpec: normalized.fabricSpec,
+    price: normalized.price,
+    shippingNote: normalized.shippingNote,
+    imageUrl: normalized.imageUrl,
+    colors: normalized.colors,
+    active: Boolean(normalized.active),
+    availabilityStatus: PRODUCT_AVAILABILITY_STATUSES.includes(normalized.availabilityStatus)
+      ? normalized.availabilityStatus
+      : 'In Stock',
+    stockBySize: normalizeStockBySize(normalized.stockBySize),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (includeCreatedAt) {
+    payload.id = normalized.id;
+    payload.createdAt = serverTimestamp();
+  }
+
+  return { normalized, payload };
+}
+
+export async function fetchActiveProducts() {
+  if (!db || !isFirebaseConfigured) {
+    return { products: getDefaultProducts(), fromFallback: true };
+  }
+
+  try {
+    const q = query(
+      collection(db, 'products'),
+      where('active', '==', true),
+      limit(50)
+    );
+    const snap = await withTimeout(getDocs(q), 8000);
+    if (snap.empty) {
+      // Also check if admin intentionally hid all products? Without an admin query we cannot tell if collection is empty vs all hidden,
+      // so fallback to defaults on empty active snapshot guarantees a working storefront on first-time setup.
+      return { products: getDefaultProducts(), fromFallback: true };
+    }
+    const products = sortCatalogProducts(
+      snap.docs.map((d) => normalizeProduct(d.data(), d.id))
+    );
+    return { products, fromFallback: false };
+  } catch (error) {
+    console.warn('Unable to fetch live products from Firestore, using defaults:', error);
+    return { products: getDefaultProducts(), fromFallback: true };
+  }
+}
+
+export async function fetchAllProductsAdmin() {
+  if (!db) {
+    throw new Error('Firebase Firestore is not configured.');
+  }
+  const path = 'products';
+  try {
+    const q = query(collection(db, path), limit(100));
+    const snap = await withTimeout(getDocs(q), 12000);
+    return sortCatalogProducts(
+      snap.docs.map((d) => normalizeProduct(d.data(), d.id))
+    );
+  } catch (error) {
+    if (isOfflineOrTimeoutError(error)) {
+      throw new Error(
+        'Unable to load products right now. Please check your internet connection and click Refresh.'
+      );
+    }
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function seedDefaultProducts() {
+  if (!db) {
+    throw new Error('Firebase Firestore is not configured.');
+  }
+  let createdCount = 0;
+  let skippedCount = 0;
+
+  for (const item of DEFAULT_PRODUCTS) {
+    const path = `products/${item.id}`;
+    try {
+      const ref = doc(db, 'products', item.id);
+      const existingSnap = await withTimeout(getDoc(ref), 8000);
+      if (existingSnap.exists()) {
+        skippedCount += 1;
+        continue;
+      }
+      const { payload } = buildProductPayloadForWrite(item, item.id, true);
+      await withTimeout(setDoc(ref, payload), 10000);
+      createdCount += 1;
+    } catch (error) {
+      if (isOfflineOrTimeoutError(error)) {
+        throw new Error('Network unavailable while seeding default products. Please retry.');
+      }
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  }
+
+  return { createdCount, skippedCount };
+}
+
+export async function saveProductRecord(rawInput, isNew = false) {
+  if (!db) {
+    throw new Error('Firebase Firestore is not configured.');
+  }
+  const baseId = isNew
+    ? slugifyProductId(rawInput.id || rawInput.name)
+    : String(rawInput.id || '').trim();
+
+  if (!baseId) {
+    throw new Error('Product ID is required.');
+  }
+
+  const path = `products/${baseId}`;
+  const ref = doc(db, 'products', baseId);
+
+  try {
+    if (isNew) {
+      const existingSnap = await withTimeout(getDoc(ref), 6000);
+      const finalId = existingSnap.exists()
+        ? `${baseId.slice(0, 48)}-${Math.random().toString(36).slice(2, 6)}`
+        : baseId;
+      const finalRef = doc(db, 'products', finalId);
+      const { normalized, payload } = buildProductPayloadForWrite(
+        { ...rawInput, id: finalId },
+        finalId,
+        true
+      );
+      await withTimeout(setDoc(finalRef, payload), 10000);
+      return normalized;
+    }
+
+    const { normalized, payload } = buildProductPayloadForWrite(
+      rawInput,
+      baseId,
+      false
+    );
+    await withTimeout(updateDoc(ref, payload), 10000);
+    return normalized;
+  } catch (error) {
+    if (isOfflineOrTimeoutError(error)) {
+      throw new Error('Network unavailable. Could not save product—please retry.');
+    }
+    handleFirestoreError(
+      error,
+      isNew ? OperationType.CREATE : OperationType.UPDATE,
+      path
+    );
+  }
+}
+
+export async function updateProductStock(productId, stockBySize, availabilityStatus) {
+  if (!db) {
+    throw new Error('Firebase Firestore is not configured.');
+  }
+  const path = `products/${productId}`;
+  const cleanStock = normalizeStockBySize(stockBySize);
+  const totalStock = cleanStock.M + cleanStock.L + cleanStock.XL + cleanStock.XXL;
+  let nextStatus = PRODUCT_AVAILABILITY_STATUSES.includes(availabilityStatus)
+    ? availabilityStatus
+    : 'In Stock';
+
+  if (totalStock === 0) {
+    nextStatus = 'Out of Stock';
+  } else if (nextStatus === 'Out of Stock') {
+    nextStatus = 'In Stock';
+  }
+
+  try {
+    await withTimeout(
+      updateDoc(doc(db, 'products', productId), {
+        stockBySize: cleanStock,
+        availabilityStatus: nextStatus,
+        updatedAt: serverTimestamp(),
+      }),
+      10000
+    );
+    return { stockBySize: cleanStock, availabilityStatus: nextStatus };
+  } catch (error) {
+    if (isOfflineOrTimeoutError(error)) {
+      throw new Error('Network unavailable. Could not save inventory—please retry.');
+    }
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function toggleProductVisibility(productId, active) {
+  if (!db) {
+    throw new Error('Firebase Firestore is not configured.');
+  }
+  const path = `products/${productId}`;
+  try {
+    await withTimeout(
+      updateDoc(doc(db, 'products', productId), {
+        active: Boolean(active),
+        updatedAt: serverTimestamp(),
+      }),
+      10000
+    );
+  } catch (error) {
+    if (isOfflineOrTimeoutError(error)) {
+      throw new Error('Network unavailable. Could not update visibility—please retry.');
+    }
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteProductRecord(productId) {
+  if (!db) {
+    throw new Error('Firebase Firestore is not configured.');
+  }
+  const path = `products/${productId}`;
+  try {
+    await withTimeout(deleteDoc(doc(db, 'products', productId)), 10000);
+  } catch (error) {
+    if (isOfflineOrTimeoutError(error)) {
+      throw new Error('Network unavailable. Could not delete product—please retry.');
+    }
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+/* ---------------- Local Cart & Draft Storage ---------------- */
 export function saveCartItems(items) {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
@@ -234,32 +494,51 @@ export function saveCartItems(items) {
   }
 }
 
-export function loadCartItems() {
+export function loadCartItems(catalogProducts = getDefaultProducts()) {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return [];
     const raw = window.localStorage.getItem(CART_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
+    const products = Array.isArray(catalogProducts) && catalogProducts.length > 0
+      ? catalogProducts
+      : getDefaultProducts();
+
+    const allocatedBySize = {};
+
     return parsed
       .map((entry) => {
-        const product = HOODIE_MODELS.find((m) => m.id === entry.modelId);
-        if (!product) return null;
-        const colorObj =
-          product.colors.find((c) => c.name === entry.color) || product.colors[0];
-        const size = ['M', 'L', 'XL', 'XXL'].includes(entry.size)
-          ? entry.size
-          : 'L';
-        const quantity = Math.max(1, Math.min(10, Math.round(Number(entry.quantity) || 1)));
+        const product = products.find(
+          (m) => m.id === entry.modelId && m.active !== false
+        );
+        if (!product || getEffectiveAvailability(product) === 'Out of Stock') {
+          return null;
+        }
+        const swatch = resolveColorSwatch(product, entry.color);
+        const size = HOODY_SIZES.includes(entry.size) ? entry.size : 'L';
+        const sizeStock = Number(product.stockBySize?.[size] ?? 0);
+        const sizeKey = `${product.id}__${size}`;
+        const usedSoFar = allocatedBySize[sizeKey] || 0;
+        const availableLeft = Math.max(0, sizeStock - usedSoFar);
+        if (availableLeft <= 0) return null;
+
+        const requestedQty = Math.max(
+          1,
+          Math.min(10, Math.round(Number(entry.quantity) || 1))
+        );
+        const quantity = Math.min(requestedQty, availableLeft);
+        allocatedBySize[sizeKey] = usedSoFar + quantity;
+
         return {
-          key: `${product.id}__${colorObj.name}__${size}`,
+          key: `${product.id}__${swatch.name}__${size}`,
           modelId: product.id,
           model: product.name,
-          color: colorObj.name,
+          color: swatch.name,
           size,
           quantity,
-          unitPrice: product.priceEgp,
-          imageUrl: colorObj.imageUrl,
+          unitPrice: product.price,
+          imageUrl: swatch.imageUrl,
         };
       })
       .filter(Boolean);
@@ -307,6 +586,7 @@ export function clearPendingOrderDraft() {
   }
 }
 
+/* ---------------- Auth & Shipping Settings ---------------- */
 export function subscribeToAuth(callback) {
   if (!auth) {
     callback(null);
@@ -387,6 +667,7 @@ export async function saveShippingConfig(flatShippingFeeEgp, freeShippingMinQty)
   }
 }
 
+/* ---------------- Order Creation & Admin Management ---------------- */
 function generateOrderCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let suffix = '';
@@ -446,7 +727,12 @@ export function buildWhatsAppOrderUrl(order, recipientPhone = '') {
   return waNumber ? `https://wa.me/${waNumber}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
 }
 
-export async function submitOrderBooking(form, cartItems, shippingConfig) {
+export async function submitOrderBooking(
+  form,
+  cartItems,
+  shippingConfig,
+  catalogProducts = getDefaultProducts()
+) {
   if (!Array.isArray(cartItems) || cartItems.length === 0) {
     throw new Error('Your cart is empty. Please add at least one hoodie before submitting.');
   }
@@ -460,25 +746,44 @@ export async function submitOrderBooking(form, cartItems, shippingConfig) {
     throw new Error('Please enter a valid Egyptian mobile or WhatsApp number.');
   }
 
+  const products = Array.isArray(catalogProducts) && catalogProducts.length > 0
+    ? catalogProducts
+    : getDefaultProducts();
+
   const paymentMethodObj =
     PAYMENT_METHODS.find((m) => m.id === form.paymentMethod) || PAYMENT_METHODS[0];
 
+  const requestedPerSize = {};
   const cleanItems = cartItems.map((entry) => {
-    const product = HOODIE_MODELS.find((m) => m.id === entry.modelId);
-    if (!product) {
-      throw new Error('One of the selected hoodie models is unavailable.');
+    const product = products.find(
+      (m) => m.id === entry.modelId && m.active !== false
+    );
+    if (!product || getEffectiveAvailability(product) === 'Out of Stock') {
+      throw new Error(
+        `"${entry.model || entry.modelId}" is currently unavailable or sold out.`
+      );
     }
-    const colorObj =
-      product.colors.find((c) => c.name === entry.color) || product.colors[0];
-    const size = ['M', 'L', 'XL', 'XXL'].includes(entry.size)
-      ? entry.size
-      : 'L';
-    const quantity = Math.max(1, Math.min(10, Math.round(Number(entry.quantity) || 1)));
-    const unitPrice = product.priceEgp;
+    const swatch = resolveColorSwatch(product, entry.color);
+    const size = HOODY_SIZES.includes(entry.size) ? entry.size : 'L';
+    const quantity = Math.max(
+      1,
+      Math.min(10, Math.round(Number(entry.quantity) || 1))
+    );
+
+    const stockForSize = Number(product.stockBySize?.[size] ?? 0);
+    const sizeKey = `${product.id}__${size}`;
+    requestedPerSize[sizeKey] = (requestedPerSize[sizeKey] || 0) + quantity;
+    if (requestedPerSize[sizeKey] > stockForSize) {
+      throw new Error(
+        `Only ${stockForSize} left in stock for ${product.name} (Size ${size}). Please adjust your cart quantity.`
+      );
+    }
+
+    const unitPrice = product.price;
     return {
       modelId: product.id,
       model: product.name,
-      color: colorObj.name,
+      color: swatch.name,
       size,
       quantity,
       unitPrice,

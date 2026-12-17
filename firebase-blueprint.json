@@ -1,5 +1,91 @@
 {
   "entities": {
+    "ProductItem": {
+      "title": "ProductItem",
+      "description": "Winter hoodie product catalog item with stock per size and storefront visibility.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Document slug/identifier matching the /products/{productId} doc ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the hoodie.",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "description": {
+          "type": "string",
+          "description": "Marketing and construction description.",
+          "maxLength": 600
+        },
+        "fabricSpec": {
+          "type": "string",
+          "description": "Short fabric specification line.",
+          "maxLength": 120
+        },
+        "price": {
+          "type": "number",
+          "description": "Unit price in EGP."
+        },
+        "shippingNote": {
+          "type": "string",
+          "description": "Delivery summary note shown on product card.",
+          "maxLength": 100
+        },
+        "imageUrl": {
+          "type": "string",
+          "description": "Primary product image URL or asset path.",
+          "maxLength": 500
+        },
+        "colors": {
+          "type": "array",
+          "description": "Available color names (1 to 10 colors)."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the product is visible on the public storefront."
+        },
+        "availabilityStatus": {
+          "type": "string",
+          "description": "Storefront availability badge.",
+          "enum": ["In Stock", "Limited Batch", "Out of Stock"]
+        },
+        "stockBySize": {
+          "type": "object",
+          "description": "Available unit counts keyed by M, L, XL, and XXL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the product was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the product was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "description",
+        "fabricSpec",
+        "price",
+        "shippingNote",
+        "imageUrl",
+        "colors",
+        "active",
+        "availabilityStatus",
+        "stockBySize",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "OrderBooking": {
       "title": "OrderBooking",
       "description": "Multi-item hoodie order booking submitted from the storefront with selectable payment method.",
@@ -144,6 +230,10 @@
     }
   },
   "firestore": {
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/ProductItem" },
+      "description": "Storefront hoodie catalog and per-size inventory. Anyone can read active products; verified store admin can read all, create, update, and delete."
+    },
     "/orders/{orderDocId}": {
       "schema": { "$ref": "#/entities/OrderBooking" },
       "description": "Multi-item customer hoodie order bookings. Public create with strict schema validation; admin-only read, update, and delete."

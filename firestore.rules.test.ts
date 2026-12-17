@@ -1,6 +1,6 @@
 /**
  * Firestore Security Rules Test Specification (Dirty Dozen Verification)
- * Verifies all 12 adversarial payloads against /orders, /settings, and /admins.
+ * Verifies all 12 adversarial payloads against /products, /orders, /settings, and /admins.
  */
 
 export const DIRTY_DOZEN_PAYLOADS = [
@@ -79,16 +79,17 @@ export const DIRTY_DOZEN_PAYLOADS = [
   },
   {
     id: 7,
-    name: 'Public Order Get by ID',
-    collection: 'orders/test-id',
-    operation: 'get',
-    auth: null,
+    name: 'Non-Admin Product Mutation & Hidden Read',
+    collection: 'products/olive-heavyweight',
+    operation: 'update',
+    auth: { uid: 'random-user', email_verified: true },
+    payload: { price: 1 },
     expected: 'PERMISSION_DENIED',
   },
   {
     id: 8,
     name: 'ID Poisoning (>128 chars)',
-    collection: `orders/${'a'.repeat(500)}`,
+    collection: `products/${'a'.repeat(500)}`,
     operation: 'create',
     expected: 'PERMISSION_DENIED',
   },

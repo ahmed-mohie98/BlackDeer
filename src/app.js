@@ -1,31 +1,46 @@
 import {
+  COLOR_IMAGES,
   DEFAULT_SHIPPING_CONFIG,
   EGYPT_GOVERNORATES,
   EGYPT_PHONE_REGEX,
-  HOODIE_MODELS,
+  HOODY_SIZES,
   ORDER_STATUSES,
   PAYMENT_METHODS,
+  PRODUCT_AVAILABILITY_STATUSES,
   SIZE_GUIDE,
   formatEgp,
+  getDefaultProducts,
+  getEffectiveAvailability,
+  getProductTotalStock,
   normalizeEgyptianPhone,
+  normalizeStockBySize,
+  resolveColorSwatch,
+  slugifyProductId,
 } from './catalog.js';
 import {
   ADMIN_EMAIL,
   buildWhatsAppOrderMessage,
   buildWhatsAppOrderUrl,
   deleteOrderRecord,
+  deleteProductRecord,
+  fetchActiveProducts,
   fetchAllOrders,
+  fetchAllProductsAdmin,
   fetchShippingConfig,
   isFirebaseConfigured,
   loadCartItems,
   loadPendingOrderDraft,
   logOut,
   saveCartItems,
+  saveProductRecord,
   saveShippingConfig,
+  seedDefaultProducts,
   signInWithGoogle,
   submitOrderBooking,
   subscribeToAuth,
+  toggleProductVisibility,
   updateOrderStatus,
+  updateProductStock,
 } from './firebase-client.js';
 
 function escapeHtml(value) {
@@ -37,10 +52,14 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+const initialProducts = getDefaultProducts();
+
 const state = {
+  products: initialProducts,
+  catalogFromFallback: true,
   filter: 'All',
   activeCardColors: Object.fromEntries(
-    HOODIE_MODELS.map((m) => [m.id, m.primaryColor])
+    initialProducts.map((m) => [m.id, m.primaryColor])
   ),
   failedImages: {},
   fit: {
@@ -54,8 +73,8 @@ const state = {
   cartDrawerOpen: false,
   addItemPanelOpen: true,
   itemBuilder: {
-    modelId: HOODIE_MODELS[0].id,
-    color: HOODIE_MODELS[0].primaryColor,
+    modelId: initialProducts[0].id,
+    color: initialProducts[0].primaryColor,
     size: 'L',
     quantity: 1,
   },
@@ -73,7 +92,7 @@ const state = {
   quickView: {
     isOpen: false,
     product: null,
-    color: HOODIE_MODELS[0].primaryColor,
+    color: initialProducts[0].primaryColor,
     size: 'L',
     quantity: 1,
     imageFailed: false,
@@ -82,9 +101,18 @@ const state = {
     isOpen: false,
     authReady: false,
     user: null,
+    activeTab: 'orders',
     orders: [],
     loadingOrders: false,
     statusFilter: 'All',
+    products: [],
+    loadingProducts: false,
+    seedingProducts: false,
+    savingProduct: false,
+    savingStockId: null,
+    confirmDeleteProductId: null,
+    editingProduct: null,
+    stockDrafts: {},
     errorMessage: null,
     savingShipping: false,
   },
@@ -114,23 +142,131 @@ function showToast(message) {
   }, 3400);
 }
 
+function getProductById(modelId) {
+  return state.products.find((m) => m.id === modelId) || null;
+}
+
 function getBuilderProduct() {
-  return (
-    HOODIE_MODELS.find((m) => m.id === state.itemBuilder.modelId) ||
-    HOODIE_MODELS[0]
-  );
+  return getProductById(state.itemBuilder.modelId) || state.products[0] || null;
 }
 
 function getActiveColorOption(product, desiredColor) {
-  return (
-    product.colors.find((c) => c.name === desiredColor) || product.colors[0]
-  );
+  return resolveColorSwatch(product, desiredColor);
 }
 
 function getPaymentMethodInfo(methodId) {
   return (
     PAYMENT_METHODS.find((m) => m.id === methodId) || PAYMENT_METHODS[0]
   );
+}
+
+function getSizeStock(product, size) {
+  if (!product || getEffectiveAvailability(product) === 'Out of Stock') {
+    return 0;
+  }
+  return Math.max(0, Number(product.stockBySize?.[size] ?? 0));
+}
+
+function getCartQtyForProductSize(modelId, size) {
+  return state.cart
+    .filter((item) => item.modelId === modelId && item.size === size)
+    .reduce((sum, item) => sum + item.quantity, 0);
+}
+
+function getRemainingStockForSize(modelId, size) {
+  const product = getProductById(modelId);
+  if (!product) return 0;
+  const total = getSizeStock(product, size);
+  const inCart = getCartQtyForProductSize(modelId, size);
+  return Math.max(0, total - inCart);
+}
+
+function hasAnyRemainingStock(product) {
+  if (!product || getEffectiveAvailability(product) === 'Out of Stock') {
+    return false;
+  }
+  return HOODY_SIZES.some((sz) => getRemainingStockForSize(product.id, sz) > 0);
+}
+
+function pickBestAvailableSize(product, preferredSize = 'L') {
+  if (!product) return 'L';
+  if (getRemainingStockForSize(product.id, preferredSize) > 0) {
+    return preferredSize;
+  }
+  const firstRemaining = HOODY_SIZES.find(
+    (sz) => getRemainingStockForSize(product.id, sz) > 0
+  );
+  if (firstRemaining) return firstRemaining;
+  const firstInStock = HOODY_SIZES.find((sz) => getSizeStock(product, sz) > 0);
+  return firstInStock || preferredSize || 'L';
+}
+
+/* ---------------- Live Storefront Catalog Sync ---------------- */
+async function refreshStorefrontProducts() {
+  const { products, fromFallback } = await fetchActiveProducts();
+  state.products = products;
+  state.catalogFromFallback = fromFallback;
+
+  // Ensure active card colors stay valid
+  const nextCardColors = {};
+  products.forEach((p) => {
+    const existingColor = state.activeCardColors[p.id];
+    nextCardColors[p.id] = p.colors.includes(existingColor)
+      ? existingColor
+      : p.primaryColor;
+  });
+  state.activeCardColors = nextCardColors;
+
+  // Sync builder selection with live products
+  const builderProduct =
+    getProductById(state.itemBuilder.modelId) || products[0] || null;
+  if (builderProduct) {
+    state.itemBuilder.modelId = builderProduct.id;
+    state.itemBuilder.color = builderProduct.colors.includes(
+      state.itemBuilder.color
+    )
+      ? state.itemBuilder.color
+      : builderProduct.primaryColor;
+    state.itemBuilder.size = pickBestAvailableSize(
+      builderProduct,
+      state.itemBuilder.size
+    );
+  }
+
+  // Re-validate cart against live prices, visibility, and stock
+  if (state.cart.length > 0) {
+    saveCartItems(state.cart);
+    state.cart = loadCartItems(state.products);
+    saveCartItems(state.cart);
+  }
+
+  // Update Quick View if open
+  if (state.quickView.isOpen && state.quickView.product) {
+    const refreshedModalProduct = getProductById(state.quickView.product.id);
+    if (refreshedModalProduct) {
+      state.quickView.product = refreshedModalProduct;
+      if (!refreshedModalProduct.colors.includes(state.quickView.color)) {
+        state.quickView.color = refreshedModalProduct.primaryColor;
+      }
+      state.quickView.size = pickBestAvailableSize(
+        refreshedModalProduct,
+        state.quickView.size
+      );
+      renderQuickViewModal();
+    } else {
+      closeQuickView();
+    }
+  }
+
+  populateOrderSelects();
+  syncOrderColorOptions();
+  renderProductGrid();
+  renderHeaderCartBadge();
+  renderCheckoutCart();
+  renderOrderCalculator();
+  if (state.cartDrawerOpen) {
+    renderCartDrawer();
+  }
 }
 
 /* ---------------- Cart Management ---------------- */
@@ -167,25 +303,60 @@ function persistAndRefreshCart() {
     state.addItemPanelOpen = true;
   }
   renderHeaderCartBadge();
+  renderProductGrid();
   renderCheckoutCart();
   renderOrderCalculator();
+  if (state.quickView.isOpen) {
+    renderQuickViewModal();
+  }
   if (state.cartDrawerOpen) {
     renderCartDrawer();
   }
 }
 
 function addItemToCart(modelId, color, size, quantity = 1) {
-  const product = HOODIE_MODELS.find((m) => m.id === modelId);
-  if (!product) return false;
+  const product = getProductById(modelId);
+  if (!product || product.active === false) {
+    showToast('This hoodie is currently unavailable.');
+    return false;
+  }
 
-  const colorObj = getActiveColorOption(product, color);
-  const validSize = ['M', 'L', 'XL', 'XXL'].includes(size) ? size : 'L';
-  const qtyToAdd = Math.max(1, Math.min(10, Math.round(Number(quantity) || 1)));
-  const key = `${product.id}__${colorObj.name}__${validSize}`;
+  if (getEffectiveAvailability(product) === 'Out of Stock') {
+    showToast(`${product.name} is currently out of stock.`);
+    return false;
+  }
+
+  const validSize = HOODY_SIZES.includes(size) ? size : 'L';
+  const sizeStock = getSizeStock(product, validSize);
+  if (sizeStock <= 0) {
+    showToast(`Size ${validSize} is out of stock for ${product.name}.`);
+    return false;
+  }
+
+  const remaining = getRemainingStockForSize(product.id, validSize);
+  if (remaining <= 0) {
+    showToast(
+      `You already have all ${sizeStock} available pieces of ${product.name} (Size ${validSize}) in your cart.`
+    );
+    return false;
+  }
+
+  const swatch = getActiveColorOption(product, color);
+  const requestedQty = Math.max(
+    1,
+    Math.min(10, Math.round(Number(quantity) || 1))
+  );
+  const qtyToAdd = Math.min(requestedQty, remaining);
+  const key = `${product.id}__${swatch.name}__${validSize}`;
 
   const existing = state.cart.find((item) => item.key === key);
   if (existing) {
-    existing.quantity = Math.min(10, existing.quantity + qtyToAdd);
+    const nextQty = Math.min(10, existing.quantity + qtyToAdd);
+    if (nextQty === existing.quantity) {
+      showToast('Maximum 10 pieces per item reached.');
+      return false;
+    }
+    existing.quantity = nextQty;
   } else {
     if (state.cart.length >= 20) {
       showToast('Cart limit reached (up to 20 line items per order).');
@@ -195,12 +366,18 @@ function addItemToCart(modelId, color, size, quantity = 1) {
       key,
       modelId: product.id,
       model: product.name,
-      color: colorObj.name,
+      color: swatch.name,
       size: validSize,
       quantity: qtyToAdd,
-      unitPrice: product.priceEgp,
-      imageUrl: colorObj.imageUrl,
+      unitPrice: product.price,
+      imageUrl: swatch.imageUrl,
     });
+  }
+
+  if (qtyToAdd < requestedQty) {
+    showToast(
+      `Adjusted quantity to ${qtyToAdd} (only ${remaining} left in Size ${validSize}).`
+    );
   }
 
   state.confirmedReceipt = null;
@@ -213,11 +390,26 @@ function updateCartItemQty(itemKey, delta) {
   const item = state.cart.find((entry) => entry.key === itemKey);
   if (!item) return;
 
-  const nextQty = item.quantity + delta;
-  if (nextQty <= 0) {
-    state.cart = state.cart.filter((entry) => entry.key !== itemKey);
+  if (delta > 0) {
+    const remaining = getRemainingStockForSize(item.modelId, item.size);
+    if (remaining <= 0) {
+      showToast(
+        `No additional stock available for ${item.model} (Size ${item.size}).`
+      );
+      return;
+    }
+    if (item.quantity >= 10) {
+      showToast('Maximum 10 pieces per line item.');
+      return;
+    }
+    item.quantity = Math.min(10, item.quantity + delta);
   } else {
-    item.quantity = Math.min(10, nextQty);
+    const nextQty = item.quantity + delta;
+    if (nextQty <= 0) {
+      state.cart = state.cart.filter((entry) => entry.key !== itemKey);
+    } else {
+      item.quantity = nextQty;
+    }
   }
   persistAndRefreshCart();
 }
@@ -290,8 +482,10 @@ function renderCartDrawer() {
   }
 
   const itemsHtml = state.cart
-    .map(
-      (item) => `
+    .map((item) => {
+      const remaining = getRemainingStockForSize(item.modelId, item.size);
+      const canInc = remaining > 0 && item.quantity < 10;
+      return `
       <div class="cart-item-row">
         <div class="cart-item-main">
           <img
@@ -315,7 +509,7 @@ function renderCartDrawer() {
               </svg>
             </button>
             <span class="qty-value">${item.quantity}</span>
-            <button type="button" data-cart-inc="${escapeHtml(item.key)}" class="qty-btn" aria-label="Increase quantity of ${escapeHtml(item.model)}">
+            <button type="button" data-cart-inc="${escapeHtml(item.key)}" class="qty-btn" ${canInc ? '' : 'disabled'} aria-label="Increase quantity of ${escapeHtml(item.model)}">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M5 12h14"></path>
                 <path d="M12 5v14"></path>
@@ -334,8 +528,8 @@ function renderCartDrawer() {
           </button>
         </div>
       </div>
-    `
-    )
+    `;
+    })
     .join('');
 
   bodyEl.innerHTML = `
@@ -420,37 +614,63 @@ function renderProductGrid() {
   const grid = document.getElementById('product-grid');
   if (!grid) return;
 
+  const visibleProducts = state.products.filter((item) => item.active !== false);
   const filtered =
     state.filter === 'All'
-      ? HOODIE_MODELS
-      : HOODIE_MODELS.filter((item) => item.availability === state.filter);
+      ? visibleProducts
+      : visibleProducts.filter(
+          (item) => getEffectiveAvailability(item) === state.filter
+        );
+
+  if (filtered.length === 0) {
+    grid.innerHTML = `
+      <div class="product-card-empty">
+        No hoodie models match the selected availability filter right now.
+      </div>
+    `;
+    return;
+  }
 
   grid.innerHTML = filtered
     .map((product) => {
       const currentColorName =
         state.activeCardColors[product.id] || product.primaryColor;
-      const colorObj = getActiveColorOption(product, currentColorName);
-      const imageKey = `${product.id}-${colorObj.name}`;
+      const swatch = getActiveColorOption(product, currentColorName);
+      const imageKey = `${product.id}-${swatch.name}`;
       const imageFailed = Boolean(state.failedImages[imageKey]);
+
+      const effectiveAvailability = getEffectiveAvailability(product);
+      const isOutOfStock = effectiveAvailability === 'Out of Stock';
+      const canAddAnySize = hasAnyRemainingStock(product);
+      const availableSizes = HOODY_SIZES.filter(
+        (sz) => getSizeStock(product, sz) > 0
+      );
+      const sizeSummaryText = isOutOfStock
+        ? 'Sold Out'
+        : `Sizes: ${availableSizes.join(', ')}`;
+
       const availabilityClass =
-        product.availability === 'In Stock'
+        effectiveAvailability === 'In Stock'
           ? 'availability-in-stock'
-          : 'availability-limited';
+          : effectiveAvailability === 'Limited Batch'
+            ? 'availability-limited'
+            : 'availability-oos';
 
       const swatchesHtml = product.colors
-        .map((c) => {
-          const isSelected = c.name === colorObj.name;
+        .map((colorName) => {
+          const colorSwatch = resolveColorSwatch(product, colorName);
+          const isSelected = colorSwatch.name === swatch.name;
           return `
             <button
               type="button"
               data-action="card-swatch"
               data-model-id="${escapeHtml(product.id)}"
-              data-color="${escapeHtml(c.name)}"
-              aria-label="Select ${escapeHtml(c.name)}"
+              data-color="${escapeHtml(colorSwatch.name)}"
+              aria-label="Select ${escapeHtml(colorSwatch.name)}"
               aria-pressed="${isSelected ? 'true' : 'false'}"
-              title="${escapeHtml(c.name)}"
+              title="${escapeHtml(colorSwatch.name)}"
               class="swatch-btn ${isSelected ? 'is-selected' : ''}"
-              style="background-color: ${escapeHtml(c.hex)};"
+              style="background-color: ${escapeHtml(colorSwatch.hex)};"
             ></button>
           `;
         })
@@ -458,16 +678,22 @@ function renderProductGrid() {
 
       const mediaHtml = !imageFailed
         ? `<img
-            src="${escapeHtml(colorObj.imageUrl)}"
-            alt="${escapeHtml(product.name)} in ${escapeHtml(colorObj.name)}"
+            src="${escapeHtml(swatch.imageUrl)}"
+            alt="${escapeHtml(product.name)} in ${escapeHtml(swatch.name)}"
             referrerpolicy="no-referrer"
             data-image-key="${escapeHtml(imageKey)}"
             class="product-thumb-img"
           />`
         : `<div class="media-fallback media-fallback--light">
             <span style="font-size: 16px; font-weight: 600;">${escapeHtml(product.name)}</span>
-            <span style="font-size: 12px; color: var(--slate); margin-top: 4px;">${escapeHtml(colorObj.name)}</span>
+            <span style="font-size: 12px; color: var(--slate); margin-top: 4px;">${escapeHtml(swatch.name)}</span>
           </div>`;
+
+      const addButtonLabel = isOutOfStock
+        ? 'Out of Stock'
+        : !canAddAnySize
+          ? 'Max in Cart'
+          : 'Add to Cart';
 
       return `
         <article class="product-card">
@@ -484,9 +710,9 @@ function renderProductGrid() {
           <div class="product-body">
             <div class="product-meta-row">
               <div class="product-meta-left">
-                <span class="${availabilityClass}">${escapeHtml(product.availability)}</span>
+                <span class="${availabilityClass}">${escapeHtml(effectiveAvailability)}</span>
                 <span class="meta-dot" aria-hidden="true">·</span>
-                <span class="meta-muted">Sizes M – XXL</span>
+                <span class="meta-muted">${escapeHtml(sizeSummaryText)}</span>
               </div>
               <span class="meta-muted">${escapeHtml(product.shippingNote)}</span>
             </div>
@@ -502,18 +728,18 @@ function renderProductGrid() {
                   ${escapeHtml(product.name)}
                 </button>
               </h3>
-              <span class="product-price">${escapeHtml(formatEgp(product.priceEgp))}</span>
+              <span class="product-price">${escapeHtml(formatEgp(product.price))}</span>
             </div>
 
             <p class="product-fabric">${escapeHtml(product.fabricSpec)}</p>
-            <p class="product-desc">${escapeHtml(product.shortDescription)}</p>
+            <p class="product-desc">${escapeHtml(product.description)}</p>
 
             <div class="product-footer">
               <div class="swatch-row">
                 <div class="swatch-group" role="group" aria-label="Color options for ${escapeHtml(product.name)}">
                   ${swatchesHtml}
                 </div>
-                <span class="swatch-label">${escapeHtml(colorObj.name)}</span>
+                <span class="swatch-label">${escapeHtml(swatch.name)}</span>
               </div>
 
               <div class="card-actions">
@@ -535,13 +761,14 @@ function renderProductGrid() {
                   data-action="add-to-cart"
                   data-model-id="${escapeHtml(product.id)}"
                   class="btn btn-gold card-action-btn"
+                  ${isOutOfStock || !canAddAnySize ? 'disabled' : ''}
                 >
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"></path>
                     <path d="M3 6h18"></path>
                     <path d="M16 10a4 4 0 0 1-8 0"></path>
                   </svg>
-                  <span>Add to Cart</span>
+                  <span>${escapeHtml(addButtonLabel)}</span>
                 </button>
               </div>
             </div>
@@ -576,8 +803,7 @@ function computeRecommendedSize() {
   if (preference === 'Relaxed' && score < 3) {
     score += 1;
   }
-  const sizes = ['M', 'L', 'XL', 'XXL'];
-  state.fit.recommendedSize = sizes[score] || 'L';
+  state.fit.recommendedSize = HOODY_SIZES[score] || 'L';
 }
 
 function renderSizeGuide() {
@@ -621,17 +847,20 @@ function renderSizeGuide() {
 
 /* ---------------- Quick View Modal ---------------- */
 function openQuickView(modelId, colorOverride) {
-  const product = HOODIE_MODELS.find((m) => m.id === modelId);
+  const product = getProductById(modelId);
   if (!product) return;
 
   const chosenColor =
     colorOverride || state.activeCardColors[product.id] || product.primaryColor;
+  const bestSize = pickBestAvailableSize(product, state.itemBuilder.size || 'L');
+  const remaining = getRemainingStockForSize(product.id, bestSize);
+
   state.quickView = {
     isOpen: true,
     product,
     color: chosenColor,
-    size: state.itemBuilder.size || 'L',
-    quantity: 1,
+    size: bestSize,
+    quantity: remaining > 0 ? 1 : 0,
     imageFailed: false,
   };
   renderQuickViewModal();
@@ -654,10 +883,21 @@ function closeQuickView() {
 }
 
 function renderQuickViewModal() {
-  const { product, color, size, quantity, imageFailed } = state.quickView;
+  const { product, color, size, imageFailed } = state.quickView;
   if (!product) return;
 
-  const colorObj = getActiveColorOption(product, color);
+  const swatch = getActiveColorOption(product, color);
+  const effectiveAvailability = getEffectiveAvailability(product);
+  const isModelOut = effectiveAvailability === 'Out of Stock';
+  const sizeStock = getSizeStock(product, size);
+  const remaining = getRemainingStockForSize(product.id, size);
+  const maxAllowed = Math.min(10, remaining);
+  const quantity =
+    maxAllowed <= 0
+      ? 0
+      : Math.max(1, Math.min(maxAllowed, state.quickView.quantity || 1));
+  state.quickView.quantity = quantity;
+
   const imgEl = document.getElementById('modal-product-img');
   const fallbackEl = document.getElementById('modal-image-fallback');
   const fallbackNameEl = document.getElementById('modal-fallback-name');
@@ -665,15 +905,15 @@ function renderQuickViewModal() {
 
   if (imgEl && fallbackEl) {
     if (!imageFailed) {
-      imgEl.src = colorObj.imageUrl;
-      imgEl.alt = `${product.name} — ${colorObj.name}`;
+      imgEl.src = swatch.imageUrl;
+      imgEl.alt = `${product.name} — ${swatch.name}`;
       imgEl.hidden = false;
       fallbackEl.hidden = true;
     } else {
       imgEl.hidden = true;
       fallbackEl.hidden = false;
       if (fallbackNameEl) fallbackNameEl.textContent = product.name;
-      if (fallbackColorEl) fallbackColorEl.textContent = colorObj.name;
+      if (fallbackColorEl) fallbackColorEl.textContent = swatch.name;
     }
   }
 
@@ -683,31 +923,48 @@ function renderQuickViewModal() {
   };
 
   setText('modal-fabric-spec', product.fabricSpec);
-  setText('modal-short-desc', product.shortDescription);
+  setText('modal-short-desc', product.description);
   setText('modal-shipping-note', product.shippingNote);
   setText('quick-view-title', product.name);
-  setText('modal-price', formatEgp(product.priceEgp));
-  setText('modal-color-label', colorObj.name);
+  setText('modal-price', formatEgp(product.price));
+  setText('modal-color-label', swatch.name);
   setText('modal-qty-display', String(quantity));
-  setText(
-    'modal-select-order-label',
-    `Add to Cart (${colorObj.name} · ${size} × ${quantity})`
-  );
+
+  const ctaBtn = document.getElementById('modal-select-order-btn');
+  const decBtn = document.getElementById('modal-qty-dec');
+  const incBtn = document.getElementById('modal-qty-inc');
+  const canAdd = !isModelOut && sizeStock > 0 && remaining > 0;
+
+  if (decBtn) decBtn.disabled = !canAdd || quantity <= 1;
+  if (incBtn) incBtn.disabled = !canAdd || quantity >= maxAllowed;
+  if (ctaBtn) ctaBtn.disabled = !canAdd;
+
+  const ctaText = isModelOut
+    ? 'Out of Stock'
+    : sizeStock <= 0
+      ? `Size ${size} Out of Stock`
+      : remaining <= 0
+        ? `Max Stock in Cart (Size ${size})`
+        : `Add to Cart (${swatch.name} · ${size} × ${quantity})`;
+  setText('modal-select-order-label', ctaText);
 
   const availEl = document.getElementById('modal-availability');
   if (availEl) {
-    availEl.textContent = product.availability;
+    availEl.textContent = effectiveAvailability;
     availEl.className =
-      product.availability === 'In Stock'
+      effectiveAvailability === 'In Stock'
         ? 'availability-in-stock'
-        : 'availability-limited';
+        : effectiveAvailability === 'Limited Batch'
+          ? 'availability-limited'
+          : 'availability-oos';
   }
 
   const colorListEl = document.getElementById('modal-color-list');
   if (colorListEl) {
     colorListEl.innerHTML = product.colors
-      .map((c) => {
-        const active = c.name === colorObj.name;
+      .map((colorName) => {
+        const c = resolveColorSwatch(product, colorName);
+        const active = c.name === swatch.name;
         return `
           <button
             type="button"
@@ -724,28 +981,31 @@ function renderQuickViewModal() {
 
   const sizeListEl = document.getElementById('modal-size-list');
   if (sizeListEl) {
-    sizeListEl.innerHTML = product.sizes
-      .map((sz) => {
-        const active = sz === size;
-        return `
-          <button
-            type="button"
-            data-modal-size="${escapeHtml(sz)}"
-            class="size-choice-btn ${active ? 'is-active' : ''}"
-          >
-            ${escapeHtml(sz)}
-          </button>
-        `;
-      })
-      .join('');
+    sizeListEl.innerHTML = HOODY_SIZES.map((sz) => {
+      const szStock = getSizeStock(product, sz);
+      const szOut = szStock <= 0;
+      const active = sz === size;
+      return `
+        <button
+          type="button"
+          data-modal-size="${escapeHtml(sz)}"
+          class="size-choice-btn ${active ? 'is-active' : ''} ${szOut ? 'is-out-of-stock' : ''}"
+          ${szOut ? 'disabled' : ''}
+        >
+          <span class="size-code-label">${escapeHtml(sz)}</span>
+          <span class="size-stock-sub">${szOut ? 'Out' : `${szStock} left`}</span>
+        </button>
+      `;
+    }).join('');
   }
 
   const tbodyEl = document.getElementById('modal-size-tbody');
   if (tbodyEl) {
     tbodyEl.innerHTML = SIZE_GUIDE.map((row) => {
       const active = row.size === size;
+      const rowOut = getSizeStock(product, row.size) <= 0;
       return `
-        <tr data-modal-size-row="${escapeHtml(row.size)}" class="${active ? 'is-active' : ''}">
+        <tr data-modal-size-row="${escapeHtml(row.size)}" class="${active ? 'is-active' : ''}" style="${rowOut ? 'opacity: 0.48; cursor: not-allowed;' : ''}">
           <td class="font-mono" style="font-weight: 600; color: var(--ink);">${escapeHtml(row.size)}</td>
           <td class="font-mono tabular-nums" style="color: var(--slate);">${escapeHtml(row.heightCm)}</td>
           <td class="font-mono tabular-nums" style="color: var(--slate);">${escapeHtml(row.weightKg)}</td>
@@ -760,10 +1020,17 @@ function renderQuickViewModal() {
 function populateOrderSelects() {
   const modelSelect = document.getElementById('order-model');
   if (modelSelect) {
-    modelSelect.innerHTML = HOODIE_MODELS.map(
-      (m) =>
-        `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)} — ${escapeHtml(formatEgp(m.priceEgp))}</option>`
-    ).join('');
+    const visible = state.products.filter((m) => m.active !== false);
+    modelSelect.innerHTML = visible
+      .map((m) => {
+        const eff = getEffectiveAvailability(m);
+        const suffix = eff === 'Out of Stock' ? ' (Out of Stock)' : '';
+        return `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)} — ${escapeHtml(formatEgp(m.price))}${suffix}</option>`;
+      })
+      .join('');
+    if (visible.length > 0) {
+      modelSelect.value = state.itemBuilder.modelId;
+    }
   }
 
   const govSelect = document.getElementById('order-governorate');
@@ -777,18 +1044,19 @@ function populateOrderSelects() {
 
 function syncOrderColorOptions() {
   const product = getBuilderProduct();
+  if (!product) return;
   const colorSelect = document.getElementById('order-color');
-  const activeColor = getActiveColorOption(product, state.itemBuilder.color);
-  state.itemBuilder.color = activeColor.name;
+  const activeSwatch = getActiveColorOption(product, state.itemBuilder.color);
+  state.itemBuilder.color = activeSwatch.name;
 
   if (colorSelect) {
     colorSelect.innerHTML = product.colors
       .map(
-        (c) =>
-          `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`
+        (colorName) =>
+          `<option value="${escapeHtml(colorName)}">${escapeHtml(colorName)}</option>`
       )
       .join('');
-    colorSelect.value = activeColor.name;
+    colorSelect.value = activeSwatch.name;
   }
 }
 
@@ -853,8 +1121,10 @@ function renderCheckoutCart() {
   }
 
   listEl.innerHTML = state.cart
-    .map(
-      (item) => `
+    .map((item) => {
+      const remaining = getRemainingStockForSize(item.modelId, item.size);
+      const canInc = remaining > 0 && item.quantity < 10;
+      return `
       <div class="cart-item-row">
         <div class="cart-item-main">
           <img
@@ -877,7 +1147,7 @@ function renderCheckoutCart() {
               </svg>
             </button>
             <span class="qty-value">${item.quantity}</span>
-            <button type="button" data-checkout-inc="${escapeHtml(item.key)}" class="qty-btn" aria-label="Increase quantity of ${escapeHtml(item.model)}">
+            <button type="button" data-checkout-inc="${escapeHtml(item.key)}" class="qty-btn" ${canInc ? '' : 'disabled'} aria-label="Increase quantity of ${escapeHtml(item.model)}">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M5 12h14"></path>
                 <path d="M12 5v14"></path>
@@ -896,8 +1166,8 @@ function renderCheckoutCart() {
           </button>
         </div>
       </div>
-    `
-    )
+    `;
+    })
     .join('');
 
   listEl.querySelectorAll('[data-checkout-dec]').forEach((btn) => {
@@ -919,34 +1189,83 @@ function renderCheckoutCart() {
 
 function renderOrderCalculator() {
   const product = getBuilderProduct();
-  const colorObj = getActiveColorOption(product, state.itemBuilder.color);
-  const { quantity: builderQty, size: builderSize } = state.itemBuilder;
   const { governorate } = state.orderForm;
   const paymentMethodObj = getPaymentMethodInfo(state.orderForm.paymentMethod);
-
   const metrics = getCartMetrics();
 
-  // Sync Item Builder Controls
-  const modelSelect = document.getElementById('order-model');
-  if (modelSelect) modelSelect.value = product.id;
+  if (product) {
+    const activeSwatch = getActiveColorOption(product, state.itemBuilder.color);
+    const effectiveAvailability = getEffectiveAvailability(product);
+    const isModelOut = effectiveAvailability === 'Out of Stock';
 
-  const colorSelect = document.getElementById('order-color');
-  if (colorSelect) colorSelect.value = colorObj.name;
+    if (getSizeStock(product, state.itemBuilder.size) <= 0) {
+      state.itemBuilder.size = pickBestAvailableSize(
+        product,
+        state.itemBuilder.size
+      );
+    }
+
+    const builderSize = state.itemBuilder.size;
+    const sizeStock = getSizeStock(product, builderSize);
+    const remaining = getRemainingStockForSize(product.id, builderSize);
+    const maxAllowed = Math.min(10, remaining);
+    const builderQty =
+      maxAllowed <= 0
+        ? 0
+        : Math.max(1, Math.min(maxAllowed, state.itemBuilder.quantity || 1));
+    state.itemBuilder.quantity = builderQty;
+
+    const modelSelect = document.getElementById('order-model');
+    if (modelSelect) modelSelect.value = product.id;
+
+    const colorSelect = document.getElementById('order-color');
+    if (colorSelect) colorSelect.value = activeSwatch.name;
+
+    const sizeGroup = document.getElementById('order-size-group');
+    if (sizeGroup) {
+      sizeGroup.innerHTML = HOODY_SIZES.map((sz) => {
+        const szStock = getSizeStock(product, sz);
+        const szOut = szStock <= 0;
+        const active = sz === builderSize;
+        return `
+          <button
+            type="button"
+            data-size="${escapeHtml(sz)}"
+            class="size-choice-btn ${active ? 'is-active' : ''} ${szOut ? 'is-out-of-stock' : ''}"
+            ${szOut ? 'disabled' : ''}
+          >
+            <span class="size-code-label">${escapeHtml(sz)}</span>
+            <span class="size-stock-sub">${szOut ? 'Out' : `${szStock} left`}</span>
+          </button>
+        `;
+      }).join('');
+    }
+
+    const qtyDisplay = document.getElementById('order-qty-display');
+    if (qtyDisplay) qtyDisplay.textContent = String(builderQty);
+
+    const canAdd = !isModelOut && sizeStock > 0 && remaining > 0;
+    const decBtn = document.getElementById('qty-dec-btn');
+    const incBtn = document.getElementById('qty-inc-btn');
+    const addBtn = document.getElementById('checkout-add-item-btn');
+    const addItemLabel = document.getElementById('checkout-add-item-label');
+
+    if (decBtn) decBtn.disabled = !canAdd || builderQty <= 1;
+    if (incBtn) incBtn.disabled = !canAdd || builderQty >= maxAllowed;
+    if (addBtn) addBtn.disabled = !canAdd;
+    if (addItemLabel) {
+      addItemLabel.textContent = isModelOut
+        ? 'Out of Stock'
+        : sizeStock <= 0
+          ? `Size ${builderSize} Out of Stock`
+          : remaining <= 0
+            ? `Max Stock in Cart`
+            : `Add to Cart · ${formatEgp(product.price * builderQty)}`;
+    }
+  }
 
   const govSelect = document.getElementById('order-governorate');
   if (govSelect) govSelect.value = governorate;
-
-  document.querySelectorAll('#order-size-group .size-choice-btn').forEach((btn) => {
-    btn.classList.toggle('is-active', btn.getAttribute('data-size') === builderSize);
-  });
-
-  const qtyDisplay = document.getElementById('order-qty-display');
-  if (qtyDisplay) qtyDisplay.textContent = String(builderQty);
-
-  const addItemLabel = document.getElementById('checkout-add-item-label');
-  if (addItemLabel) {
-    addItemLabel.textContent = `Add to Cart · ${formatEgp(product.priceEgp * builderQty)}`;
-  }
 
   const thresholdNote = document.getElementById('shipping-threshold-note');
   if (thresholdNote) {
@@ -955,12 +1274,11 @@ function renderOrderCalculator() {
     } else if (metrics.qualifiesFree) {
       thresholdNote.textContent = 'Complimentary shipping unlocked';
     } else {
-      const remaining = metrics.freeShippingMinQty - metrics.totalQuantity;
-      thresholdNote.textContent = `Add ${remaining} more hoodie${remaining === 1 ? '' : 's'} for free shipping`;
+      const remainingFree = metrics.freeShippingMinQty - metrics.totalQuantity;
+      thresholdNote.textContent = `Add ${remainingFree} more hoodie${remainingFree === 1 ? '' : 's'} for free shipping`;
     }
   }
 
-  // Sync Summary Cart Items
   const summaryItemsEl = document.getElementById('summary-cart-items');
   if (summaryItemsEl) {
     if (state.cart.length === 0) {
@@ -1068,10 +1386,12 @@ function renderValidationErrors() {
 function validateOrderForm() {
   const nextErrors = {};
   if (state.cart.length === 0) {
-    nextErrors.cart = 'Please add at least one hoodie to your cart before confirming your order.';
+    nextErrors.cart =
+      'Please add at least one hoodie to your cart before confirming your order.';
   }
   if (state.orderForm.fullName.trim().length < 2) {
-    nextErrors.fullName = 'Please enter your full name (at least 2 characters).';
+    nextErrors.fullName =
+      'Please enter your full name (at least 2 characters).';
   }
   const cleanPhone = normalizeEgyptianPhone(state.orderForm.phone);
   if (!EGYPT_PHONE_REGEX.test(cleanPhone)) {
@@ -1252,12 +1572,46 @@ function renderReceiptView() {
     ?.addEventListener('click', () => window.print());
 }
 
-/* ---------------- Store Admin Drawer ---------------- */
+/* ---------------- Store Admin Drawer (Orders + Products & Inventory) ---------------- */
 function isAuthorizedAdmin() {
   return (
     Boolean(state.admin.user?.emailVerified) &&
     state.admin.user?.email === ADMIN_EMAIL
   );
+}
+
+function createEmptyProductDraft() {
+  return {
+    isNew: true,
+    id: '',
+    name: '',
+    description: '',
+    fabricSpec: 'Warm Brushed Winter Fleece · Combed Cotton',
+    price: 1350,
+    shippingNote: 'Delivery across Egypt',
+    imageUrl: COLOR_IMAGES['Classic Black'],
+    colorsText: 'Classic Black, Olive Green, Heather Gray',
+    availabilityStatus: 'In Stock',
+    active: true,
+    stockBySize: { M: 5, L: 8, XL: 6, XXL: 4 },
+  };
+}
+
+function createEditProductDraft(product) {
+  return {
+    isNew: false,
+    id: product.id,
+    name: product.name,
+    description: product.description,
+    fabricSpec: product.fabricSpec,
+    price: product.price,
+    shippingNote: product.shippingNote,
+    imageUrl: product.imageUrl,
+    colorsText: (product.colors || []).join(', '),
+    availabilityStatus: product.availabilityStatus,
+    active: product.active !== false,
+    stockBySize: { ...product.stockBySize },
+  };
 }
 
 async function loadAdminOrders() {
@@ -1276,6 +1630,33 @@ async function loadAdminOrders() {
   }
 }
 
+async function loadAdminProducts() {
+  if (!isAuthorizedAdmin()) return;
+  state.admin.loadingProducts = true;
+  state.admin.errorMessage = null;
+  renderAdminDrawer();
+  try {
+    const adminProducts = await fetchAllProductsAdmin();
+    state.admin.products = adminProducts;
+    const nextDrafts = {};
+    adminProducts.forEach((p) => {
+      nextDrafts[p.id] = { ...p.stockBySize };
+    });
+    state.admin.stockDrafts = nextDrafts;
+  } catch (err) {
+    state.admin.errorMessage =
+      err instanceof Error ? err.message : 'Unable to load products.';
+  } finally {
+    state.admin.loadingProducts = false;
+    renderAdminDrawer();
+  }
+}
+
+async function loadAdminDashboardData() {
+  if (!isAuthorizedAdmin()) return;
+  await Promise.all([loadAdminOrders(), loadAdminProducts()]);
+}
+
 function openAdminDrawer() {
   state.admin.isOpen = true;
   const drawer = document.getElementById('admin-drawer');
@@ -1285,7 +1666,7 @@ function openAdminDrawer() {
   }
   renderAdminDrawer();
   if (state.admin.authReady && isAuthorizedAdmin()) {
-    void loadAdminOrders();
+    void loadAdminDashboardData();
   }
 }
 
@@ -1305,6 +1686,703 @@ function closeAdminDrawer() {
   }
 }
 
+function renderAdminOrdersTab(ordersContentHtml, statusOptionsHtml, filteredCount) {
+  const { statusFilter, savingShipping } = state.admin;
+  return `
+    <div class="admin-box admin-box--muted">
+      <h3 style="font-size: 12px; font-weight: 600; color: var(--ink); letter-spacing: 0.02em; margin-bottom: 12px;">
+        Configurable Shipping Pricing
+      </h3>
+      <div class="admin-shipping-grid">
+        <div>
+          <label for="admin-flat-fee" style="display: block; font-size: 12px; color: var(--slate); margin-bottom: 4px;">
+            Flat Shipping (EGP)
+          </label>
+          <input id="admin-flat-fee" type="number" min="0" max="500" value="${state.shippingConfig.flatShippingFeeEgp}" class="input-control font-mono" style="height: 40px;" />
+        </div>
+        <div>
+          <label for="admin-min-qty" style="display: block; font-size: 12px; color: var(--slate); margin-bottom: 4px;">
+            Free Shipping Min Qty
+          </label>
+          <input id="admin-min-qty" type="number" min="1" max="20" value="${state.shippingConfig.freeShippingMinQty}" class="input-control font-mono" style="height: 40px;" />
+        </div>
+        <button type="button" id="admin-save-shipping-btn" class="btn btn-navy" style="height: 40px; padding: 0 16px; font-size: 12px;" ${savingShipping ? 'disabled' : ''}>
+          ${savingShipping ? 'Saving...' : 'Update Fee'}
+        </button>
+      </div>
+    </div>
+
+    <div>
+      <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px;">
+        <h3 style="font-size: 16px; font-weight: 600; color: var(--ink);">
+          Booked Orders (${filteredCount})
+        </h3>
+        <select id="admin-status-filter" aria-label="Filter orders by status" class="input-control" style="width: auto; height: 36px; font-size: 12px; padding: 0 12px;">
+          <option value="All" ${statusFilter === 'All' ? 'selected' : ''}>All Statuses</option>
+          ${statusOptionsHtml}
+        </select>
+      </div>
+      ${ordersContentHtml}
+    </div>
+  `;
+}
+
+function renderAdminProductEditorForm(draft) {
+  const { savingProduct } = state.admin;
+  const imagePresets = [
+    ['Olive Green', COLOR_IMAGES['Olive Green']],
+    ['Classic Black', COLOR_IMAGES['Classic Black']],
+    ['Heather Gray', COLOR_IMAGES['Heather Gray']],
+    ['Off-White', COLOR_IMAGES['Off-White']],
+  ];
+  const colorPresets = [
+    'Olive Green',
+    'Classic Black',
+    'Heather Gray',
+    'Off-White',
+    'Deep Navy',
+    'Charcoal',
+    'Burgundy',
+    'Sand',
+  ];
+
+  return `
+    <form id="admin-product-form" class="admin-product-form" novalidate>
+      <div class="admin-product-form-header">
+        <h3 style="font-size: 15px; font-weight: 700; color: var(--navy);">
+          ${draft.isNew ? 'Add New Hoodie to Catalog' : `Edit: ${escapeHtml(draft.name)}`}
+        </h3>
+        <button type="button" id="admin-cancel-product-btn" class="btn btn-outline btn-sm">
+          Cancel
+        </button>
+      </div>
+
+      <div class="form-grid" style="gap: 12px;">
+        <div>
+          <label for="admin-prod-name" class="field-label">Product Name *</label>
+          <input id="admin-prod-name" type="text" maxlength="100" required value="${escapeHtml(draft.name)}" placeholder="e.g. Burgundy Heavyweight Hoodie" class="input-control" />
+        </div>
+
+        <div>
+          <label for="admin-prod-id" class="field-label">Product ID / Slug</label>
+          <input id="admin-prod-id" type="text" maxlength="64" value="${escapeHtml(draft.id)}" ${draft.isNew ? '' : 'disabled'} placeholder="Auto-generated from name" class="input-control font-mono" />
+        </div>
+
+        <div>
+          <label for="admin-prod-price" class="field-label">Price (EGP) *</label>
+          <input id="admin-prod-price" type="number" min="100" max="50000" required value="${Number(draft.price || 1350)}" class="input-control font-mono" />
+        </div>
+
+        <div>
+          <label for="admin-prod-status" class="field-label">Availability Status</label>
+          <select id="admin-prod-status" class="input-control">
+            ${PRODUCT_AVAILABILITY_STATUSES.map(
+              (st) =>
+                `<option value="${escapeHtml(st)}" ${draft.availabilityStatus === st ? 'selected' : ''}>${escapeHtml(st)}</option>`
+            ).join('')}
+          </select>
+        </div>
+
+        <div>
+          <label for="admin-prod-fabric" class="field-label">Fabric Spec</label>
+          <input id="admin-prod-fabric" type="text" maxlength="120" value="${escapeHtml(draft.fabricSpec)}" class="input-control" />
+        </div>
+
+        <div>
+          <label for="admin-prod-shipping" class="field-label">Shipping Note</label>
+          <input id="admin-prod-shipping" type="text" maxlength="100" value="${escapeHtml(draft.shippingNote)}" class="input-control" />
+        </div>
+
+        <div class="field-full">
+          <label for="admin-prod-image" class="field-label">Image URL</label>
+          <input id="admin-prod-image" type="text" maxlength="500" value="${escapeHtml(draft.imageUrl)}" placeholder="/src/assets/images/... or https://..." class="input-control font-mono" />
+          <div class="admin-preset-row">
+            <span style="font-size: 11px; color: var(--slate);">Studio photos:</span>
+            ${imagePresets
+              .map(
+                ([label, url]) =>
+                  `<button type="button" data-img-preset="${escapeHtml(url)}" class="admin-preset-btn">${escapeHtml(label)}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+
+        <div class="field-full">
+          <label for="admin-prod-colors" class="field-label">Colors (comma-separated) *</label>
+          <input id="admin-prod-colors" type="text" value="${escapeHtml(draft.colorsText)}" placeholder="Classic Black, Olive Green, Burgundy" class="input-control" />
+          <div class="admin-preset-row">
+            <span style="font-size: 11px; color: var(--slate);">Quick toggle:</span>
+            ${colorPresets
+              .map(
+                (colorName) =>
+                  `<button type="button" data-color-chip="${escapeHtml(colorName)}" class="admin-preset-btn">+ ${escapeHtml(colorName)}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+
+        <div class="field-full">
+          <label for="admin-prod-desc" class="field-label">Description</label>
+          <textarea id="admin-prod-desc" rows="2" maxlength="600" class="input-control textarea-control">${escapeHtml(draft.description)}</textarea>
+        </div>
+
+        <div class="field-full">
+          <span class="field-label">Stock by Size</span>
+          <div class="admin-stock-grid">
+            ${HOODY_SIZES.map(
+              (sz) => `
+              <div class="admin-stock-cell">
+                <label for="admin-prod-stock-${sz}" class="admin-stock-label">Size ${sz}</label>
+                <input id="admin-prod-stock-${sz}" type="number" min="0" max="9999" value="${Number(draft.stockBySize?.[sz] ?? 0)}" class="input-control font-mono" style="height: 36px;" />
+              </div>
+            `
+            ).join('')}
+          </div>
+        </div>
+
+        <div class="field-full">
+          <label class="admin-checkbox-row">
+            <input id="admin-prod-active" type="checkbox" ${draft.active ? 'checked' : ''} />
+            <span>Show on storefront (Active)</span>
+          </label>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding-top: 6px;">
+        <button type="button" id="admin-cancel-product-btn-2" class="btn btn-outline btn-sm">
+          Cancel
+        </button>
+        <button type="submit" id="admin-save-product-btn" class="btn btn-gold btn-sm" ${savingProduct ? 'disabled' : ''}>
+          ${savingProduct ? 'Saving...' : draft.isNew ? 'Create Hoodie' : 'Save Changes'}
+        </button>
+      </div>
+    </form>
+  `;
+}
+
+function renderAdminProductsTab() {
+  const {
+    products,
+    loadingProducts,
+    seedingProducts,
+    editingProduct,
+    savingStockId,
+    confirmDeleteProductId,
+    stockDrafts,
+  } = state.admin;
+
+  const toolbarHtml = `
+    <div class="admin-products-toolbar">
+      <div>
+        <h3 style="font-size: 16px; font-weight: 600; color: var(--ink);">
+          Catalog &amp; Size Inventory (${products.length})
+        </h3>
+      </div>
+      <div class="admin-toolbar-actions">
+        <button type="button" id="admin-seed-products-btn" class="btn btn-secondary-light btn-sm" ${seedingProducts ? 'disabled' : ''}>
+          ${seedingProducts ? 'Seeding...' : 'Seed Default Products'}
+        </button>
+        <button type="button" id="admin-add-product-btn" class="btn btn-gold btn-sm">
+          + Add New Hoodie
+        </button>
+      </div>
+    </div>
+  `;
+
+  const unseededNoticeHtml =
+    !loadingProducts && products.length === 0
+      ? `<div class="admin-info-banner">
+          <strong>Firestore catalog is empty.</strong> The storefront is currently showing built-in fallback hoodies. Click <strong>Seed Default Products</strong> to import the 4 default hoodies into Firestore so you can manage live stock and visibility.
+        </div>`
+      : '';
+
+  const editorHtml = editingProduct
+    ? renderAdminProductEditorForm(editingProduct)
+    : '';
+
+  const listHtml = loadingProducts
+    ? `<div style="display: flex; align-items: center; justify-content: center; padding: 40px 0; font-size: 14px; color: var(--slate); gap: 8px;">
+        <span class="spinner"></span>
+        <span>Loading products...</span>
+      </div>`
+    : products.length === 0
+      ? `<div class="admin-box" style="text-align: center; font-size: 13px; color: var(--slate);">
+          No products saved in Firestore yet.
+        </div>`
+      : `<div class="admin-products-list">
+          ${products
+            .map((product) => {
+              const draftStock =
+                stockDrafts[product.id] || product.stockBySize;
+              const isDirty = HOODY_SIZES.some(
+                (sz) =>
+                  Number(draftStock[sz] ?? 0) !==
+                  Number(product.stockBySize?.[sz] ?? 0)
+              );
+              const totalUnits = getProductTotalStock({
+                stockBySize: draftStock,
+              });
+              const effectiveStatus = getEffectiveAvailability({
+                ...product,
+                stockBySize: draftStock,
+              });
+              const statusChipClass =
+                effectiveStatus === 'In Stock'
+                  ? 'admin-status-chip--visible'
+                  : effectiveStatus === 'Limited Batch'
+                    ? 'admin-status-chip--limited'
+                    : 'admin-status-chip--oos';
+              const isConfirmDelete = confirmDeleteProductId === product.id;
+
+              return `
+              <div class="admin-product-card ${product.active ? '' : 'is-hidden-product'}">
+                <div class="admin-product-top">
+                  <div class="admin-product-identity">
+                    <img
+                      src="${escapeHtml(product.imageUrl)}"
+                      alt="${escapeHtml(product.name)}"
+                      referrerpolicy="no-referrer"
+                      class="admin-product-thumb"
+                    />
+                    <div style="min-width: 0;">
+                      <p style="font-size: 14px; font-weight: 700; color: var(--ink); line-height: 1.3;">
+                        ${escapeHtml(product.name)}
+                      </p>
+                      <p class="font-mono" style="font-size: 11px; color: var(--slate); margin-top: 2px;">
+                        ${escapeHtml(product.id)} · <strong style="color: var(--navy);">${escapeHtml(formatEgp(product.price))}</strong>
+                      </p>
+                      <div class="admin-badge-row">
+                        <span class="admin-status-chip ${product.active ? 'admin-status-chip--visible' : 'admin-status-chip--hidden'}">
+                          ${product.active ? 'Visible' : 'Hidden'}
+                        </span>
+                        <span class="admin-status-chip ${statusChipClass}">
+                          ${escapeHtml(effectiveStatus)}
+                        </span>
+                        <span style="font-size: 11px; color: var(--slate);">
+                          ${escapeHtml((product.colors || []).join(', '))}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="admin-stock-editor">
+                  <div class="admin-stock-grid">
+                    ${HOODY_SIZES.map((sz) => {
+                      const val = Number(draftStock[sz] ?? 0);
+                      return `
+                        <div class="admin-stock-cell">
+                          <span class="admin-stock-label">
+                            <span>${sz}</span>
+                            <span style="color: ${val === 0 ? 'var(--danger)' : 'var(--slate)'}; font-weight: 500;">${val === 0 ? 'Out' : 'pcs'}</span>
+                          </span>
+                          <div class="admin-stock-stepper">
+                            <button type="button" data-stock-step="-1" data-prod-id="${escapeHtml(product.id)}" data-stock-size="${sz}" class="admin-stock-step-btn" aria-label="Decrease ${sz} stock for ${escapeHtml(product.name)}">-</button>
+                            <input
+                              type="number"
+                              min="0"
+                              max="9999"
+                              value="${val}"
+                              data-stock-input="${escapeHtml(product.id)}"
+                              data-stock-size="${sz}"
+                              aria-label="${sz} stock for ${escapeHtml(product.name)}"
+                              class="admin-stock-input"
+                            />
+                            <button type="button" data-stock-step="1" data-prod-id="${escapeHtml(product.id)}" data-stock-size="${sz}" class="admin-stock-step-btn" aria-label="Increase ${sz} stock for ${escapeHtml(product.name)}">+</button>
+                          </div>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+
+                  <div class="admin-stock-footer">
+                    <span style="font-size: 11px; color: var(--slate);">
+                      Total stock: <strong class="font-mono" style="color: var(--ink);">${totalUnits} pcs</strong>
+                      ${isDirty ? '<span style="color: var(--amber-text); font-weight: 600;"> · Unsaved changes</span>' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      data-save-stock="${escapeHtml(product.id)}"
+                      class="btn ${isDirty ? 'btn-gold' : 'btn-navy'} btn-sm"
+                      style="min-height: 32px; padding: 6px 12px;"
+                      ${savingStockId === product.id ? 'disabled' : ''}
+                    >
+                      ${savingStockId === product.id ? 'Saving...' : 'Save Stock'}
+                    </button>
+                  </div>
+                </div>
+
+                <div class="admin-product-actions">
+                  <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+                    <button type="button" data-edit-product="${escapeHtml(product.id)}" class="btn btn-secondary-light btn-sm" style="min-height: 32px; padding: 6px 12px;">
+                      Edit Details
+                    </button>
+                    <button type="button" data-toggle-visibility="${escapeHtml(product.id)}" class="btn btn-outline btn-sm" style="min-height: 32px; padding: 6px 12px;">
+                      ${product.active ? 'Hide from Store' : 'Show on Store'}
+                    </button>
+                  </div>
+
+                  ${
+                    isConfirmDelete
+                      ? `<div style="display: flex; align-items: center; gap: 6px;">
+                          <button type="button" data-confirm-delete-product="${escapeHtml(product.id)}" class="btn btn-sm" style="min-height: 32px; padding: 6px 10px; background-color: var(--danger); color: var(--white);">
+                            Confirm Delete
+                          </button>
+                          <button type="button" data-cancel-delete-product="${escapeHtml(product.id)}" class="btn btn-outline btn-sm" style="min-height: 32px; padding: 6px 10px;">
+                            Cancel
+                          </button>
+                        </div>`
+                      : `<button type="button" data-delete-product="${escapeHtml(product.id)}" class="btn-delete">
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M3 6h18"></path>
+                            <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path>
+                            <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path>
+                          </svg>
+                          <span>Delete</span>
+                        </button>`
+                  }
+                </div>
+              </div>
+            `;
+            })
+            .join('')}
+        </div>`;
+
+  return `
+    ${toolbarHtml}
+    ${unseededNoticeHtml}
+    ${editorHtml}
+    ${listHtml}
+  `;
+}
+
+function wireAdminProductsEvents(bodyEl) {
+  document
+    .getElementById('admin-add-product-btn')
+    ?.addEventListener('click', () => {
+      state.admin.editingProduct = createEmptyProductDraft();
+      state.admin.errorMessage = null;
+      renderAdminDrawer();
+    });
+
+  document
+    .getElementById('admin-seed-products-btn')
+    ?.addEventListener('click', async () => {
+      state.admin.seedingProducts = true;
+      state.admin.errorMessage = null;
+      renderAdminDrawer();
+      try {
+        const { createdCount, skippedCount } = await seedDefaultProducts();
+        await Promise.all([loadAdminProducts(), refreshStorefrontProducts()]);
+        showToast(
+          createdCount > 0
+            ? `Seeded ${createdCount} default hoodies to Firestore${skippedCount > 0 ? ` (${skippedCount} already existed)` : ''}.`
+            : 'All default hoodies already exist in Firestore.'
+        );
+      } catch (err) {
+        state.admin.errorMessage =
+          err instanceof Error ? err.message : 'Failed to seed default products.';
+      } finally {
+        state.admin.seedingProducts = false;
+        renderAdminDrawer();
+      }
+    });
+
+  const cancelEditor = () => {
+    state.admin.editingProduct = null;
+    state.admin.errorMessage = null;
+    renderAdminDrawer();
+  };
+  document
+    .getElementById('admin-cancel-product-btn')
+    ?.addEventListener('click', cancelEditor);
+  document
+    .getElementById('admin-cancel-product-btn-2')
+    ?.addEventListener('click', cancelEditor);
+
+  const formEl = document.getElementById('admin-product-form');
+  if (formEl && state.admin.editingProduct) {
+    const syncDraftFromForm = () => {
+      if (!state.admin.editingProduct) return;
+      const d = state.admin.editingProduct;
+      d.name = document.getElementById('admin-prod-name')?.value ?? d.name;
+      if (d.isNew) {
+        d.id = document.getElementById('admin-prod-id')?.value ?? d.id;
+      }
+      d.price = Number(
+        document.getElementById('admin-prod-price')?.value ?? d.price
+      );
+      d.availabilityStatus =
+        document.getElementById('admin-prod-status')?.value ??
+        d.availabilityStatus;
+      d.fabricSpec =
+        document.getElementById('admin-prod-fabric')?.value ?? d.fabricSpec;
+      d.shippingNote =
+        document.getElementById('admin-prod-shipping')?.value ?? d.shippingNote;
+      d.imageUrl =
+        document.getElementById('admin-prod-image')?.value ?? d.imageUrl;
+      d.colorsText =
+        document.getElementById('admin-prod-colors')?.value ?? d.colorsText;
+      d.description =
+        document.getElementById('admin-prod-desc')?.value ?? d.description;
+      d.active = Boolean(document.getElementById('admin-prod-active')?.checked);
+      d.stockBySize = {
+        M: Number(document.getElementById('admin-prod-stock-M')?.value ?? 0),
+        L: Number(document.getElementById('admin-prod-stock-L')?.value ?? 0),
+        XL: Number(document.getElementById('admin-prod-stock-XL')?.value ?? 0),
+        XXL: Number(
+          document.getElementById('admin-prod-stock-XXL')?.value ?? 0
+        ),
+      };
+    };
+
+    formEl.querySelectorAll('[data-img-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const presetUrl = btn.getAttribute('data-img-preset');
+        const imgInput = document.getElementById('admin-prod-image');
+        if (presetUrl && imgInput) {
+          imgInput.value = presetUrl;
+          syncDraftFromForm();
+        }
+      });
+    });
+
+    formEl.querySelectorAll('[data-color-chip]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const chipColor = btn.getAttribute('data-color-chip');
+        const colorsInput = document.getElementById('admin-prod-colors');
+        if (!chipColor || !colorsInput) return;
+        const current = colorsInput.value
+          .split(',')
+          .map((c) => c.trim())
+          .filter(Boolean);
+        const exists = current.some(
+          (c) => c.toLowerCase() === chipColor.toLowerCase()
+        );
+        const next = exists
+          ? current.filter((c) => c.toLowerCase() !== chipColor.toLowerCase())
+          : [...current, chipColor];
+        colorsInput.value = next.join(', ');
+        syncDraftFromForm();
+      });
+    });
+
+    formEl.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      syncDraftFromForm();
+      const draft = state.admin.editingProduct;
+      if (!draft) return;
+
+      const parsedColors = String(draft.colorsText || '')
+        .split(',')
+        .map((c) => c.trim())
+        .filter((c) => c.length >= 2 && c.length <= 40);
+
+      if (draft.name.trim().length < 2) {
+        state.admin.errorMessage =
+          'Please enter a product name (at least 2 characters).';
+        renderAdminDrawer();
+        return;
+      }
+      if (parsedColors.length === 0) {
+        state.admin.errorMessage =
+          'Please enter at least one colorway (e.g. Classic Black).';
+        renderAdminDrawer();
+        return;
+      }
+
+      state.admin.savingProduct = true;
+      state.admin.errorMessage = null;
+      renderAdminDrawer();
+
+      try {
+        await saveProductRecord(
+          {
+            id: draft.isNew ? slugifyProductId(draft.id || draft.name) : draft.id,
+            name: draft.name,
+            description: draft.description,
+            fabricSpec: draft.fabricSpec,
+            price: draft.price,
+            shippingNote: draft.shippingNote,
+            imageUrl: draft.imageUrl,
+            colors: parsedColors,
+            availabilityStatus: draft.availabilityStatus,
+            active: draft.active,
+            stockBySize: normalizeStockBySize(draft.stockBySize),
+          },
+          draft.isNew
+        );
+
+        state.admin.editingProduct = null;
+        await Promise.all([loadAdminProducts(), refreshStorefrontProducts()]);
+        showToast(
+          draft.isNew
+            ? `Added "${draft.name.trim()}" to catalog.`
+            : `Updated "${draft.name.trim()}".`
+        );
+      } catch (err) {
+        state.admin.errorMessage =
+          err instanceof Error ? err.message : 'Failed to save product.';
+      } finally {
+        state.admin.savingProduct = false;
+        renderAdminDrawer();
+      }
+    });
+  }
+
+  bodyEl.querySelectorAll('[data-stock-step]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const prodId = btn.getAttribute('data-prod-id');
+      const sz = btn.getAttribute('data-stock-size');
+      const delta = Number(btn.getAttribute('data-stock-step') || 0);
+      if (!prodId || !sz) return;
+      const prod = state.admin.products.find((p) => p.id === prodId);
+      const currentDraft = state.admin.stockDrafts[prodId] || {
+        ...(prod?.stockBySize || { M: 0, L: 0, XL: 0, XXL: 0 }),
+      };
+      const nextVal = Math.max(
+        0,
+        Math.min(9999, Number(currentDraft[sz] ?? 0) + delta)
+      );
+      state.admin.stockDrafts[prodId] = { ...currentDraft, [sz]: nextVal };
+      renderAdminDrawer();
+    });
+  });
+
+  bodyEl.querySelectorAll('input[data-stock-input]').forEach((input) => {
+    input.addEventListener('change', (e) => {
+      const prodId = input.getAttribute('data-stock-input');
+      const sz = input.getAttribute('data-stock-size');
+      if (!prodId || !sz) return;
+      const prod = state.admin.products.find((p) => p.id === prodId);
+      const currentDraft = state.admin.stockDrafts[prodId] || {
+        ...(prod?.stockBySize || { M: 0, L: 0, XL: 0, XXL: 0 }),
+      };
+      const nextVal = Math.max(
+        0,
+        Math.min(9999, Math.round(Number(e.target.value) || 0))
+      );
+      state.admin.stockDrafts[prodId] = { ...currentDraft, [sz]: nextVal };
+      renderAdminDrawer();
+    });
+  });
+
+  bodyEl.querySelectorAll('[data-save-stock]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const prodId = btn.getAttribute('data-save-stock');
+      if (!prodId) return;
+      const prod = state.admin.products.find((p) => p.id === prodId);
+      if (!prod) return;
+      const draftStock = state.admin.stockDrafts[prodId] || prod.stockBySize;
+
+      state.admin.savingStockId = prodId;
+      state.admin.errorMessage = null;
+      renderAdminDrawer();
+      try {
+        const result = await updateProductStock(
+          prodId,
+          draftStock,
+          prod.availabilityStatus
+        );
+        state.admin.products = state.admin.products.map((p) =>
+          p.id === prodId
+            ? {
+                ...p,
+                stockBySize: result.stockBySize,
+                availabilityStatus: result.availabilityStatus,
+              }
+            : p
+        );
+        state.admin.stockDrafts[prodId] = { ...result.stockBySize };
+        await refreshStorefrontProducts();
+        showToast(`Saved stock for ${prod.name}`);
+      } catch (err) {
+        state.admin.errorMessage =
+          err instanceof Error ? err.message : 'Failed to update stock.';
+      } finally {
+        state.admin.savingStockId = null;
+        renderAdminDrawer();
+      }
+    });
+  });
+
+  bodyEl.querySelectorAll('[data-edit-product]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const prodId = btn.getAttribute('data-edit-product');
+      const prod = state.admin.products.find((p) => p.id === prodId);
+      if (!prod) return;
+      state.admin.editingProduct = createEditProductDraft(prod);
+      state.admin.errorMessage = null;
+      renderAdminDrawer();
+    });
+  });
+
+  bodyEl.querySelectorAll('[data-toggle-visibility]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const prodId = btn.getAttribute('data-toggle-visibility');
+      const prod = state.admin.products.find((p) => p.id === prodId);
+      if (!prod) return;
+      const nextActive = !prod.active;
+      state.admin.errorMessage = null;
+      try {
+        await toggleProductVisibility(prodId, nextActive);
+        state.admin.products = state.admin.products.map((p) =>
+          p.id === prodId ? { ...p, active: nextActive } : p
+        );
+        await refreshStorefrontProducts();
+        showToast(
+          nextActive
+            ? `${prod.name} is now visible on the storefront.`
+            : `${prod.name} hidden from the storefront.`
+        );
+        renderAdminDrawer();
+      } catch (err) {
+        state.admin.errorMessage =
+          err instanceof Error ? err.message : 'Failed to update visibility.';
+        renderAdminDrawer();
+      }
+    });
+  });
+
+  bodyEl.querySelectorAll('[data-delete-product]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.admin.confirmDeleteProductId =
+        btn.getAttribute('data-delete-product');
+      renderAdminDrawer();
+    });
+  });
+
+  bodyEl.querySelectorAll('[data-cancel-delete-product]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.admin.confirmDeleteProductId = null;
+      renderAdminDrawer();
+    });
+  });
+
+  bodyEl.querySelectorAll('[data-confirm-delete-product]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const prodId = btn.getAttribute('data-confirm-delete-product');
+      if (!prodId) return;
+      state.admin.errorMessage = null;
+      try {
+        await deleteProductRecord(prodId);
+        state.admin.confirmDeleteProductId = null;
+        state.admin.products = state.admin.products.filter(
+          (p) => p.id !== prodId
+        );
+        delete state.admin.stockDrafts[prodId];
+        await refreshStorefrontProducts();
+        showToast('Product deleted from Firestore.');
+        renderAdminDrawer();
+      } catch (err) {
+        state.admin.errorMessage =
+          err instanceof Error ? err.message : 'Failed to delete product.';
+        renderAdminDrawer();
+      }
+    });
+  });
+}
+
 function renderAdminDrawer() {
   if (!state.admin.isOpen) return;
   const bodyEl = document.getElementById('admin-drawer-body');
@@ -1319,8 +2397,16 @@ function renderAdminDrawer() {
     return;
   }
 
-  const { authReady, user, orders, loadingOrders, statusFilter, errorMessage, savingShipping } =
-    state.admin;
+  const {
+    authReady,
+    user,
+    activeTab,
+    orders,
+    loadingOrders,
+    statusFilter,
+    products,
+    errorMessage,
+  } = state.admin;
 
   if (!authReady) {
     bodyEl.innerHTML = `
@@ -1339,7 +2425,7 @@ function renderAdminDrawer() {
           Store Administrator Sign-In
         </h3>
         <p style="font-size: 14px; color: var(--slate); margin-bottom: 20px;">
-          Sign in with the store owner Google account to view customer bookings, update delivery status, and configure flat shipping fees.
+          Sign in with the store owner Google account to manage hoodie inventory, view customer bookings, update delivery status, and configure flat shipping fees.
         </p>
         ${errorMessage ? `<div class="alert-error" style="margin-bottom: 16px; text-align: left;"><span>${escapeHtml(errorMessage)}</span></div>` : ''}
         <button type="button" id="admin-signin-btn" class="btn btn-gold" style="padding: 10px 20px; min-height: 44px; font-size: 14px;">
@@ -1472,6 +2558,15 @@ function renderAdminDrawer() {
             .join('')}
         </div>`;
 
+  const tabBodyHtml =
+    activeTab === 'products'
+      ? renderAdminProductsTab()
+      : renderAdminOrdersTab(
+          ordersContentHtml,
+          statusOptionsHtml,
+          filteredOrders.length
+        );
+
   bodyEl.innerHTML = `
     <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border);">
       <div style="font-size: 12px; color: var(--slate);">
@@ -1487,51 +2582,44 @@ function renderAdminDrawer() {
       </div>
     </div>
 
-    <div class="admin-box admin-box--muted">
-      <h3 style="font-size: 12px; font-weight: 600; color: var(--ink); letter-spacing: 0.02em; margin-bottom: 12px;">
-        Configurable Shipping Pricing
-      </h3>
-      <div class="admin-shipping-grid">
-        <div>
-          <label for="admin-flat-fee" style="display: block; font-size: 12px; color: var(--slate); margin-bottom: 4px;">
-            Flat Shipping (EGP)
-          </label>
-          <input id="admin-flat-fee" type="number" min="0" max="500" value="${state.shippingConfig.flatShippingFeeEgp}" class="input-control font-mono" style="height: 40px;" />
-        </div>
-        <div>
-          <label for="admin-min-qty" style="display: block; font-size: 12px; color: var(--slate); margin-bottom: 4px;">
-            Free Shipping Min Qty
-          </label>
-          <input id="admin-min-qty" type="number" min="1" max="20" value="${state.shippingConfig.freeShippingMinQty}" class="input-control font-mono" style="height: 40px;" />
-        </div>
-        <button type="button" id="admin-save-shipping-btn" class="btn btn-navy" style="height: 40px; padding: 0 16px; font-size: 12px;" ${savingShipping ? 'disabled' : ''}>
-          ${savingShipping ? 'Saving...' : 'Update Fee'}
-        </button>
-      </div>
+    <div class="admin-tabs" role="tablist" aria-label="Admin sections">
+      <button type="button" role="tab" aria-selected="${activeTab === 'orders' ? 'true' : 'false'}" data-admin-tab="orders" class="admin-tab-btn ${activeTab === 'orders' ? 'is-active' : ''}">
+        <span>Orders &amp; Shipping</span>
+        <span class="admin-tab-count">${orders.length}</span>
+      </button>
+      <button type="button" role="tab" aria-selected="${activeTab === 'products' ? 'true' : 'false'}" data-admin-tab="products" class="admin-tab-btn ${activeTab === 'products' ? 'is-active' : ''}">
+        <span>Products &amp; Inventory</span>
+        <span class="admin-tab-count">${products.length}</span>
+      </button>
     </div>
 
-    ${errorMessage ? `<div class="alert-error">${escapeHtml(errorMessage)}</div>` : ''}
+    ${errorMessage ? `<div class="alert-error"><span>${escapeHtml(errorMessage)}</span></div>` : ''}
 
-    <div>
-      <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px;">
-        <h3 style="font-size: 16px; font-weight: 600; color: var(--ink);">
-          Booked Orders (${filteredOrders.length})
-        </h3>
-        <select id="admin-status-filter" aria-label="Filter orders by status" class="input-control" style="width: auto; height: 36px; font-size: 12px; padding: 0 12px;">
-          <option value="All" ${statusFilter === 'All' ? 'selected' : ''}>All Statuses</option>
-          ${statusOptionsHtml}
-        </select>
-      </div>
-      ${ordersContentHtml}
-    </div>
+    ${tabBodyHtml}
   `;
+
+  bodyEl.querySelectorAll('[data-admin-tab]').forEach((tabBtn) => {
+    tabBtn.addEventListener('click', () => {
+      const nextTab = tabBtn.getAttribute('data-admin-tab');
+      if (nextTab === 'orders' || nextTab === 'products') {
+        state.admin.activeTab = nextTab;
+        state.admin.errorMessage = null;
+        renderAdminDrawer();
+      }
+    });
+  });
 
   document
     .getElementById('admin-refresh-btn')
-    ?.addEventListener('click', () => void loadAdminOrders());
+    ?.addEventListener('click', () => void loadAdminDashboardData());
   document
     .getElementById('admin-signout-btn')
     ?.addEventListener('click', () => void logOut().catch(() => {}));
+
+  if (activeTab === 'products') {
+    wireAdminProductsEvents(bodyEl);
+    return;
+  }
 
   document
     .getElementById('admin-status-filter')
@@ -1606,8 +2694,8 @@ function init() {
   const yearEl = document.getElementById('footer-year');
   if (yearEl) yearEl.textContent = String(new Date().getFullYear());
 
-  // Load persisted cart items
-  state.cart = loadCartItems();
+  // Load persisted cart items against initial defaults (re-synced when Firestore catalog loads)
+  state.cart = loadCartItems(state.products);
   state.addItemPanelOpen = state.cart.length === 0;
 
   // Hero Image Fallback
@@ -1697,10 +2785,11 @@ function init() {
     } else if (action === 'quick-view') {
       openQuickView(modelId);
     } else if (action === 'add-to-cart') {
-      const product = HOODIE_MODELS.find((m) => m.id === modelId);
+      const product = getProductById(modelId);
       if (!product) return;
       const chosenColor = state.activeCardColors[modelId] || product.primaryColor;
-      const chosenSize = state.itemBuilder.size || 'L';
+      const preferredSize = state.itemBuilder.size || 'L';
+      const chosenSize = pickBestAvailableSize(product, preferredSize);
       if (addItemToCart(modelId, chosenColor, chosenSize, 1)) {
         showToast(`Added ${product.name} (${chosenColor}, ${chosenSize}) to cart`);
         openCartDrawer();
@@ -1739,9 +2828,18 @@ function init() {
     .getElementById('modal-size-list')
     ?.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-modal-size]');
-      if (!btn) return;
-      state.quickView.size = btn.getAttribute('data-modal-size');
-      renderQuickViewModal();
+      if (!btn || btn.disabled) return;
+      const nextSize = btn.getAttribute('data-modal-size');
+      if (nextSize && state.quickView.product) {
+        if (getSizeStock(state.quickView.product, nextSize) <= 0) return;
+        state.quickView.size = nextSize;
+        const remaining = getRemainingStockForSize(
+          state.quickView.product.id,
+          nextSize
+        );
+        state.quickView.quantity = remaining > 0 ? 1 : 0;
+        renderQuickViewModal();
+      }
     });
 
   document.getElementById('modal-qty-dec')?.addEventListener('click', () => {
@@ -1750,7 +2848,14 @@ function init() {
   });
 
   document.getElementById('modal-qty-inc')?.addEventListener('click', () => {
-    state.quickView.quantity = Math.min(10, state.quickView.quantity + 1);
+    if (!state.quickView.product) return;
+    const remaining = getRemainingStockForSize(
+      state.quickView.product.id,
+      state.quickView.size
+    );
+    const maxAllowed = Math.min(10, remaining);
+    if (maxAllowed <= 0) return;
+    state.quickView.quantity = Math.min(maxAllowed, state.quickView.quantity + 1);
     renderQuickViewModal();
   });
 
@@ -1758,8 +2863,17 @@ function init() {
     .getElementById('modal-size-tbody')
     ?.addEventListener('click', (e) => {
       const row = e.target.closest('tr[data-modal-size-row]');
-      if (!row) return;
-      state.quickView.size = row.getAttribute('data-modal-size-row');
+      if (!row || !state.quickView.product) return;
+      const nextSize = row.getAttribute('data-modal-size-row');
+      if (!nextSize || getSizeStock(state.quickView.product, nextSize) <= 0) {
+        return;
+      }
+      state.quickView.size = nextSize;
+      const remaining = getRemainingStockForSize(
+        state.quickView.product.id,
+        nextSize
+      );
+      state.quickView.quantity = remaining > 0 ? 1 : 0;
       renderQuickViewModal();
     });
 
@@ -1770,7 +2884,9 @@ function init() {
       const { product, color, size, quantity } = state.quickView;
       if (addItemToCart(product.id, color, size, quantity)) {
         closeQuickView();
-        showToast(`Added ${quantity} × ${product.name} (${color}, ${size}) to cart`);
+        showToast(
+          `Added ${quantity} × ${product.name} (${color}, ${size}) to cart`
+        );
         openCartDrawer();
       }
     });
@@ -1815,15 +2931,18 @@ function init() {
 
   document.getElementById('order-model')?.addEventListener('change', (e) => {
     const nextModel = e.target.value;
-    const nextProduct = HOODIE_MODELS.find((m) => m.id === nextModel);
+    const nextProduct = getProductById(nextModel);
     if (!nextProduct) return;
-    const keepsColor = nextProduct.colors.some(
-      (c) => c.name === state.itemBuilder.color
-    );
+    const keepsColor = nextProduct.colors.includes(state.itemBuilder.color);
     state.itemBuilder.modelId = nextProduct.id;
     state.itemBuilder.color = keepsColor
       ? state.itemBuilder.color
       : nextProduct.primaryColor;
+    state.itemBuilder.size = pickBestAvailableSize(
+      nextProduct,
+      state.itemBuilder.size
+    );
+    state.itemBuilder.quantity = 1;
     syncOrderColorOptions();
     renderOrderCalculator();
   });
@@ -1837,8 +2956,12 @@ function init() {
     .getElementById('order-size-group')
     ?.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-size]');
-      if (!btn) return;
-      state.itemBuilder.size = btn.getAttribute('data-size') || 'L';
+      if (!btn || btn.disabled) return;
+      const nextSize = btn.getAttribute('data-size') || 'L';
+      const product = getBuilderProduct();
+      if (product && getSizeStock(product, nextSize) <= 0) return;
+      state.itemBuilder.size = nextSize;
+      state.itemBuilder.quantity = 1;
       renderOrderCalculator();
     });
 
@@ -1848,7 +2971,18 @@ function init() {
   });
 
   document.getElementById('qty-inc-btn')?.addEventListener('click', () => {
-    state.itemBuilder.quantity = Math.min(10, state.itemBuilder.quantity + 1);
+    const product = getBuilderProduct();
+    if (!product) return;
+    const remaining = getRemainingStockForSize(
+      product.id,
+      state.itemBuilder.size
+    );
+    const maxAllowed = Math.min(10, remaining);
+    if (maxAllowed <= 0) return;
+    state.itemBuilder.quantity = Math.min(
+      maxAllowed,
+      state.itemBuilder.quantity + 1
+    );
     renderOrderCalculator();
   });
 
@@ -1857,12 +2991,14 @@ function init() {
     ?.addEventListener('click', () => {
       const { modelId, color, size, quantity } = state.itemBuilder;
       const product = getBuilderProduct();
-      if (addItemToCart(modelId, color, size, quantity)) {
+      if (product && addItemToCart(modelId, color, size, quantity)) {
         state.itemBuilder.quantity = 1;
         state.addItemPanelOpen = false;
         renderCheckoutCart();
         renderOrderCalculator();
-        showToast(`Added ${quantity} × ${product.name} (${color}, ${size}) to cart`);
+        showToast(
+          `Added ${quantity} × ${product.name} (${color}, ${size}) to cart`
+        );
       }
     });
 
@@ -1978,12 +3114,14 @@ function init() {
         const receipt = await submitOrderBooking(
           state.orderForm,
           state.cart,
-          state.shippingConfig
+          state.shippingConfig,
+          state.products
         );
         state.cart = [];
         state.addItemPanelOpen = true;
         state.confirmedReceipt = receipt;
         renderHeaderCartBadge();
+        renderProductGrid();
         renderCheckoutCart();
         renderReceiptView();
         scrollToSection('order-booking');
@@ -2048,13 +3186,15 @@ function init() {
     openAdminDrawer();
   }
 
-  // Sync Firebase Auth & Shipping Config
+  // Fetch live active products & shipping config from Firestore
+  void refreshStorefrontProducts();
+
   subscribeToAuth((user) => {
     state.admin.user = user;
     state.admin.authReady = true;
     if (state.admin.isOpen) {
       if (isAuthorizedAdmin()) {
-        void loadAdminOrders();
+        void loadAdminDashboardData();
       } else {
         renderAdminDrawer();
       }

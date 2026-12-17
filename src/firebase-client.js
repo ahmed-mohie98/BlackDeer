@@ -95,6 +95,14 @@ export const STORE_WHATSAPP_NUMBER = readEnv(
   ''
 );
 
+export const DEFAULT_GOOGLE_SHEETS_WEBHOOK_URL =
+  'https://script.google.com/macros/s/AKfycbwrdtGiYJAb3_dNYOzKahod0GheyjDtyH7Bv9NOhLFLa-K1TG4SaIvKLNDbdD-lW7jV/exec';
+
+export const GOOGLE_SHEETS_WEBHOOK_URL = readEnv(
+  'VITE_GOOGLE_SHEETS_WEBHOOK_URL',
+  DEFAULT_GOOGLE_SHEETS_WEBHOOK_URL
+);
+
 export const isFirebaseConfigured = Boolean(
   resolvedConfig.apiKey &&
     resolvedConfig.projectId &&
@@ -682,14 +690,34 @@ function generateDocId() {
   return `ord_${Date.now()}_${randomPart}`;
 }
 
-export function buildWhatsAppOrderMessage(order) {
-  const items = Array.isArray(order.items) ? order.items : [];
-  const itemsLines = items
+export function formatWhatsAppPhoneNumber(rawPhone) {
+  const digits = normalizeEgyptianPhone(rawPhone).replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('01') && digits.length === 11) {
+    return `20${digits.slice(1)}`;
+  }
+  if (digits.startsWith('1') && digits.length === 10) {
+    return `20${digits}`;
+  }
+  if (digits.startsWith('00')) {
+    return digits.slice(2);
+  }
+  return digits;
+}
+
+function formatOrderItemsSummary(items) {
+  const list = Array.isArray(items) ? items : [];
+  return list
     .map(
       (item, index) =>
         `${index + 1}. ${item.model} (${item.color}, Size ${item.size}) x${item.quantity} — ${formatEgp(item.lineTotal ?? item.unitPrice * item.quantity)}`
     )
     .join('\n');
+}
+
+export function buildWhatsAppOrderMessage(order) {
+  const items = Array.isArray(order.items) ? order.items : [];
+  const itemsLines = formatOrderItemsSummary(items);
 
   const lines = [
     `BLACK DEER Order Confirmation`,
@@ -715,16 +743,119 @@ export function buildWhatsAppOrderMessage(order) {
 }
 
 export function buildWhatsAppOrderUrl(order, recipientPhone = '') {
-  const cleanRecipient = normalizeEgyptianPhone(recipientPhone).replace(/^\+/, '');
-  let waNumber = cleanRecipient;
-  if (waNumber && waNumber.startsWith('01') && waNumber.length === 11) {
-    waNumber = `20${waNumber.slice(1)}`;
-  } else if (!waNumber && STORE_WHATSAPP_NUMBER) {
-    waNumber = normalizeEgyptianPhone(STORE_WHATSAPP_NUMBER).replace(/^\+/, '');
+  const waNumber = formatWhatsAppPhoneNumber(
+    recipientPhone || STORE_WHATSAPP_NUMBER
+  );
+  const encoded = encodeURIComponent(buildWhatsAppOrderMessage(order));
+  return waNumber
+    ? `https://wa.me/${waNumber}?text=${encoded}`
+    : `https://wa.me/?text=${encoded}`;
+}
+
+export function buildAdminWhatsAppCustomerMessage(order) {
+  const status = String(order.status || 'Pending Confirmation');
+  const paymentMethod = String(order.paymentMethod || 'Cash on Delivery (COD)');
+  const itemsLines = formatOrderItemsSummary(order.items);
+
+  let statusLine = `We received your order #${order.orderId} and would like to confirm your sizing and delivery details.`;
+  if (status === 'Confirmed') {
+    statusLine = `Your BLACK DEER order #${order.orderId} is confirmed and currently being prepared for dispatch.`;
+  } else if (status === 'Out for Delivery') {
+    statusLine = `Good news! Your BLACK DEER order #${order.orderId} is now out for delivery to ${order.governorate}.`;
+  } else if (status === 'Delivered') {
+    statusLine = `Your BLACK DEER order #${order.orderId} has been delivered. Thank you for choosing BLACK DEER!`;
+  } else if (status === 'Cancelled') {
+    statusLine = `Update on your BLACK DEER order #${order.orderId}: this order has been cancelled. Reply here if you would like to reorder.`;
   }
 
-  const encoded = encodeURIComponent(buildWhatsAppOrderMessage(order));
-  return waNumber ? `https://wa.me/${waNumber}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
+  let paymentLine = `Payment: Cash on Delivery (${formatEgp(order.totalAmount)} payable to the courier on arrival).`;
+  if (paymentMethod === 'InstaPay / Bank Transfer') {
+    paymentLine = `Payment: InstaPay / Bank Transfer (${formatEgp(order.totalAmount)}). Please reply here so we can share our InstaPay handle and confirm transfer before dispatch.`;
+  } else if (paymentMethod === 'Mobile Wallet') {
+    paymentLine = `Payment: Mobile Wallet (${formatEgp(order.totalAmount)}). Please reply here so we can share our verified Mobile Wallet number to confirm transfer before dispatch.`;
+  }
+
+  const lines = [
+    `Hello ${order.customerName},`,
+    statusLine,
+    ``,
+    `Order Summary (${order.totalQuantity} pcs):`,
+    itemsLines,
+    ``,
+    `Subtotal: ${formatEgp(order.subtotalAmount)}`,
+    `Shipping: ${order.shippingFee === 0 ? 'FREE' : formatEgp(order.shippingFee)}`,
+    `Total Amount: ${formatEgp(order.totalAmount)}`,
+    `Address: ${order.governorate} — ${order.address}`,
+    paymentLine,
+  ];
+
+  if (order.notes) {
+    lines.push(`Notes: ${order.notes}`);
+  }
+
+  if (status === 'Pending Confirmation' || status === 'Confirmed') {
+    lines.push('', `Please reply to confirm so we can proceed smoothly.`);
+  }
+
+  return lines.join('\n');
+}
+
+export function buildAdminWhatsAppCustomerUrl(order) {
+  const waNumber = formatWhatsAppPhoneNumber(order.phone);
+  const encoded = encodeURIComponent(buildAdminWhatsAppCustomerMessage(order));
+  return waNumber
+    ? `https://wa.me/${waNumber}?text=${encoded}`
+    : `https://wa.me/?text=${encoded}`;
+}
+
+export async function logOrderToGoogleSheets(order) {
+  const webhookUrl = String(GOOGLE_SHEETS_WEBHOOK_URL || '').trim();
+  if (!webhookUrl || typeof fetch !== 'function') return;
+
+  const itemsSummary = (Array.isArray(order.items) ? order.items : [])
+    .map(
+      (item, idx) =>
+        `${idx + 1}. ${item.model} (${item.color}, Size ${item.size}) x${item.quantity}`
+    )
+    .join('\n');
+
+  const sheetPayload = {
+    orderId: order.orderId,
+    customerName: order.customerName,
+    phone: order.phone,
+    governorate: order.governorate,
+    address: order.address,
+    itemsSummary,
+    paymentMethod: order.paymentMethod || 'Cash on Delivery (COD)',
+    subtotal: Number(order.subtotalAmount ?? 0),
+    shippingFee: Number(order.shippingFee ?? 0),
+    totalAmount: Number(order.totalAmount ?? 0),
+    status: order.status || 'Pending Confirmation',
+    notes: order.notes || '',
+  };
+
+  const controller =
+    typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId =
+    controller !== null ? setTimeout(() => controller.abort(), 5000) : null;
+
+  try {
+    await fetch(webhookUrl, {
+      method: 'POST',
+      mode: 'no-cors',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      body: JSON.stringify(sheetPayload),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch (err) {
+    console.warn('Google Sheets webhook logging skipped:', err);
+  } finally {
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+    }
+  }
 }
 
 export async function submitOrderBooking(
@@ -850,7 +981,7 @@ export async function submitOrderBooking(
     clearPendingOrderDraft();
     clearCartItems();
 
-    return {
+    const savedReceipt = {
       id: orderDocId,
       orderId,
       customerName: cleanName,
@@ -867,6 +998,10 @@ export async function submitOrderBooking(
       status: 'Pending Confirmation',
       createdAtIso: new Date().toISOString(),
     };
+
+    void logOrderToGoogleSheets(savedReceipt);
+
+    return savedReceipt;
   } catch (error) {
     if (isOfflineOrTimeoutError(error)) {
       savePendingOrderDraft(form);

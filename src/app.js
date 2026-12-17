@@ -19,6 +19,7 @@ import {
 } from './catalog.js';
 import {
   ADMIN_EMAIL,
+  buildAdminWhatsAppCustomerUrl,
   buildWhatsAppOrderMessage,
   buildWhatsAppOrderUrl,
   deleteOrderRecord,
@@ -1519,7 +1520,7 @@ function renderReceiptView() {
 
     <div class="receipt-actions" style="flex-wrap: wrap;">
       <a href="${escapeHtml(whatsappUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-whatsapp" style="padding: 12px 20px; min-height: 44px; font-size: 14px; flex: 1 1 200px;">
-        Send Order on WhatsApp
+        Confirm Order on WhatsApp
       </a>
       <button type="button" id="receipt-copy-wa-btn" class="btn btn-secondary-light" style="padding: 12px 18px; min-height: 44px; font-size: 14px;">
         Copy Details
@@ -1540,7 +1541,7 @@ function renderReceiptView() {
         await navigator.clipboard.writeText(buildWhatsAppOrderMessage(r));
         showToast('Order summary copied for WhatsApp.');
       } catch {
-        showToast('Use the Send Order on WhatsApp button above.');
+        showToast('Use the Confirm Order on WhatsApp button above.');
       }
     });
 
@@ -2502,7 +2503,7 @@ function renderAdminDrawer() {
                     </div>`
                 )
                 .join('');
-              const waCustomerUrl = buildWhatsAppOrderUrl(order, order.phone);
+              const waCustomerUrl = buildAdminWhatsAppCustomerUrl(order);
 
               return `
               <div class="admin-order-card">

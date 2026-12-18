@@ -103,6 +103,32 @@ export const GOOGLE_SHEETS_WEBHOOK_URL = readEnv(
   DEFAULT_GOOGLE_SHEETS_WEBHOOK_URL
 );
 
+export const PAYMENT_CONFIG = {
+  vodafoneCashNumber: readEnv('VITE_VODAFONE_CASH_NUMBER', ''),
+  bankAliasOrIban: readEnv('VITE_BANK_ALIAS_OR_IBAN', ''),
+  bankBeneficiaryName: readEnv('VITE_BANK_BENEFICIARY_NAME', ''),
+};
+
+export function getPaymentMethodKey(paymentMethod) {
+  const value = String(paymentMethod || '').trim().toLowerCase();
+  if (
+    value === 'vodafone_cash' ||
+    value.includes('vodafone') ||
+    value.includes('wallet')
+  ) {
+    return 'vodafone_cash';
+  }
+  if (
+    value === 'bank_transfer' ||
+    value === 'instapay' ||
+    value.includes('instapay') ||
+    value.includes('bank')
+  ) {
+    return 'bank_transfer';
+  }
+  return 'cod';
+}
+
 export const isFirebaseConfigured = Boolean(
   resolvedConfig.apiKey &&
     resolvedConfig.projectId &&
@@ -705,6 +731,17 @@ export function formatWhatsAppPhoneNumber(rawPhone) {
   return digits;
 }
 
+function formatEgpAr(amount) {
+  return `${Number(amount || 0).toLocaleString('en-US')} ج.م`;
+}
+
+function getArabicPaymentMethodLabel(paymentMethod) {
+  const methodKey = getPaymentMethodKey(paymentMethod);
+  if (methodKey === 'bank_transfer') return 'إنستا باي / تحويل بنكي';
+  if (methodKey === 'vodafone_cash') return 'محفظة إلكترونية / فودافون كاش';
+  return 'الدفع عند الاستلام';
+}
+
 function formatOrderItemsSummary(items) {
   const list = Array.isArray(items) ? items : [];
   return list
@@ -715,31 +752,73 @@ function formatOrderItemsSummary(items) {
     .join('\n');
 }
 
+function formatOrderItemsSummaryAr(items) {
+  const list = Array.isArray(items) ? items : [];
+  return list
+    .map(
+      (item, index) =>
+        `${index + 1}. ${item.model} (${item.color}، مقاس ${item.size}) × ${item.quantity} — ${formatEgpAr(item.lineTotal ?? item.unitPrice * item.quantity)}`
+    )
+    .join('\n');
+}
+
 export function buildWhatsAppOrderMessage(order) {
   const items = Array.isArray(order.items) ? order.items : [];
-  const itemsLines = formatOrderItemsSummary(items);
+  const itemsLinesEn = formatOrderItemsSummary(items);
+  const itemsLinesAr = formatOrderItemsSummaryAr(items);
+  const paymentMethodLabel = order.paymentMethod || 'Cash on Delivery (COD)';
+  const paymentMethodAr = getArabicPaymentMethodLabel(paymentMethodLabel);
+  const methodKey = getPaymentMethodKey(paymentMethodLabel);
 
-  const lines = [
+  const enLines = [
     `BLACK DEER Order Confirmation`,
     `Order ID: ${order.orderId}`,
     `Name: ${order.customerName}`,
     `Phone: ${order.phone}`,
     `Delivery: ${order.governorate} — ${order.address}`,
-    `Payment Method: ${order.paymentMethod || 'Cash on Delivery (COD)'}`,
+    `Payment Method: ${paymentMethodLabel}`,
     ``,
     `Items (${order.totalQuantity} pcs):`,
-    itemsLines,
+    itemsLinesEn,
     ``,
     `Subtotal: ${formatEgp(order.subtotalAmount)}`,
     `Shipping: ${order.shippingFee === 0 ? 'FREE' : formatEgp(order.shippingFee)}`,
-    `Estimated Total: ${formatEgp(order.totalAmount)}`,
+    `Total Amount: ${formatEgp(order.totalAmount)}`,
+  ];
+
+  const arLines = [
+    `تأكيد طلب BLACK DEER`,
+    `رقم الطلب: ${order.orderId}`,
+    `الاسم: ${order.customerName}`,
+    `رقم الهاتف: ${order.phone}`,
+    `التوصيل: ${order.governorate} — ${order.address}`,
+    `طريقة الدفع: ${paymentMethodAr}`,
+    ``,
+    `المنتجات (${order.totalQuantity} قطعة):`,
+    itemsLinesAr,
+    ``,
+    `المجموع الفرعي: ${formatEgpAr(order.subtotalAmount)}`,
+    `الشحن: ${order.shippingFee === 0 ? 'مجاني' : formatEgpAr(order.shippingFee)}`,
+    `الإجمالي: ${formatEgpAr(order.totalAmount)}`,
   ];
 
   if (order.notes) {
-    lines.push(`Notes: ${order.notes}`);
+    enLines.push(`Notes: ${order.notes}`);
+    arLines.push(`ملاحظات: ${order.notes}`);
   }
 
-  return lines.join('\n');
+  if (methodKey !== 'cod') {
+    enLines.push(
+      ``,
+      `Payment Screenshot: Please attach your transfer screenshot in this chat so we can verify and confirm your order.`
+    );
+    arLines.push(
+      ``,
+      `صورة التحويل: يرجى إرفاق صورة إيصال التحويل في هذه المحادثة حتى نتمكن من مراجعة وتأكيد طلبك.`
+    );
+  }
+
+  return `${enLines.join('\n')}\n\n\n${arLines.join('\n')}`;
 }
 
 export function buildWhatsAppOrderUrl(order, recipientPhone = '') {
@@ -755,49 +834,77 @@ export function buildWhatsAppOrderUrl(order, recipientPhone = '') {
 export function buildAdminWhatsAppCustomerMessage(order) {
   const status = String(order.status || 'Pending Confirmation');
   const paymentMethod = String(order.paymentMethod || 'Cash on Delivery (COD)');
-  const itemsLines = formatOrderItemsSummary(order.items);
+  const methodKey = getPaymentMethodKey(paymentMethod);
+  const itemsLinesEn = formatOrderItemsSummary(order.items);
+  const itemsLinesAr = formatOrderItemsSummaryAr(order.items);
 
-  let statusLine = `We received your order #${order.orderId} and would like to confirm your sizing and delivery details.`;
+  let statusLineEn = `We received your order #${order.orderId} and would like to confirm your sizing and delivery details.`;
+  let statusLineAr = `تم استلام طلبك رقم #${order.orderId} ونود تأكيد المقاسات وتفاصيل التوصيل معك.`;
+
   if (status === 'Confirmed') {
-    statusLine = `Your BLACK DEER order #${order.orderId} is confirmed and currently being prepared for dispatch.`;
+    statusLineEn = `Your BLACK DEER order #${order.orderId} is confirmed and currently being prepared for dispatch.`;
+    statusLineAr = `تم تأكيد طلبك من BLACK DEER رقم #${order.orderId} وجاري تجهيزه للشحن حالياً.`;
   } else if (status === 'Out for Delivery') {
-    statusLine = `Good news! Your BLACK DEER order #${order.orderId} is now out for delivery to ${order.governorate}.`;
+    statusLineEn = `Good news! Your BLACK DEER order #${order.orderId} is now out for delivery to ${order.governorate}.`;
+    statusLineAr = `خبر سار! طلبك من BLACK DEER رقم #${order.orderId} خرج للتوصيل الآن إلى ${order.governorate}.`;
   } else if (status === 'Delivered') {
-    statusLine = `Your BLACK DEER order #${order.orderId} has been delivered. Thank you for choosing BLACK DEER!`;
+    statusLineEn = `Your BLACK DEER order #${order.orderId} has been delivered. Thank you for choosing BLACK DEER!`;
+    statusLineAr = `تم تسليم طلبك من BLACK DEER رقم #${order.orderId}. شكراً لاختيارك BLACK DEER!`;
   } else if (status === 'Cancelled') {
-    statusLine = `Update on your BLACK DEER order #${order.orderId}: this order has been cancelled. Reply here if you would like to reorder.`;
+    statusLineEn = `Update on your BLACK DEER order #${order.orderId}: this order has been cancelled. Reply here if you would like to reorder.`;
+    statusLineAr = `تحديث بخصوص طلبك من BLACK DEER رقم #${order.orderId}: تم إلغاء هذا الطلب. يمكنك الرد هنا إذا كنت ترغب في إعادة الطلب.`;
   }
 
-  let paymentLine = `Payment: Cash on Delivery (${formatEgp(order.totalAmount)} payable to the courier on arrival).`;
-  if (paymentMethod === 'InstaPay / Bank Transfer') {
-    paymentLine = `Payment: InstaPay / Bank Transfer (${formatEgp(order.totalAmount)}). Please reply here so we can share our InstaPay handle and confirm transfer before dispatch.`;
-  } else if (paymentMethod === 'Mobile Wallet') {
-    paymentLine = `Payment: Mobile Wallet (${formatEgp(order.totalAmount)}). Please reply here so we can share our verified Mobile Wallet number to confirm transfer before dispatch.`;
+  let paymentLineEn = `Payment: Cash on Delivery (${formatEgp(order.totalAmount)} payable to the courier on arrival).`;
+  let paymentLineAr = `طريقة الدفع: الدفع عند الاستلام (${formatEgpAr(order.totalAmount)} تُدفع للمندوب عند الوصول).`;
+
+  if (methodKey === 'bank_transfer') {
+    paymentLineEn = `Payment: InstaPay / Bank Transfer (${formatEgp(order.totalAmount)}). Please transfer using the details on your receipt and attach the transfer screenshot in this chat to confirm before dispatch.`;
+    paymentLineAr = `طريقة الدفع: إنستا باي / تحويل بنكي (${formatEgpAr(order.totalAmount)}). يرجى التحويل باستخدام البيانات الموضحة في الإيصال وإرفاق صورة التحويل في هذه المحادثة للتأكيد قبل الشحن.`;
+  } else if (methodKey === 'vodafone_cash') {
+    paymentLineEn = `Payment: Mobile Wallet / Vodafone Cash (${formatEgp(order.totalAmount)}). Please transfer using the number on your receipt and attach the transfer screenshot in this chat to confirm before dispatch.`;
+    paymentLineAr = `طريقة الدفع: محفظة إلكترونية / فودافون كاش (${formatEgpAr(order.totalAmount)}). يرجى التحويل باستخدام الرقم الموضح في الإيصال وإرفاق صورة التحويل في هذه المحادثة للتأكيد قبل الشحن.`;
   }
 
-  const lines = [
+  const enLines = [
     `Hello ${order.customerName},`,
-    statusLine,
+    statusLineEn,
     ``,
     `Order Summary (${order.totalQuantity} pcs):`,
-    itemsLines,
+    itemsLinesEn,
     ``,
     `Subtotal: ${formatEgp(order.subtotalAmount)}`,
     `Shipping: ${order.shippingFee === 0 ? 'FREE' : formatEgp(order.shippingFee)}`,
     `Total Amount: ${formatEgp(order.totalAmount)}`,
     `Address: ${order.governorate} — ${order.address}`,
-    paymentLine,
+    paymentLineEn,
+  ];
+
+  const arLines = [
+    `مرحباً ${order.customerName}،`,
+    statusLineAr,
+    ``,
+    `ملخص الطلب (${order.totalQuantity} قطعة):`,
+    itemsLinesAr,
+    ``,
+    `المجموع الفرعي: ${formatEgpAr(order.subtotalAmount)}`,
+    `الشحن: ${order.shippingFee === 0 ? 'مجاني' : formatEgpAr(order.shippingFee)}`,
+    `الإجمالي: ${formatEgpAr(order.totalAmount)}`,
+    `العنوان: ${order.governorate} — ${order.address}`,
+    paymentLineAr,
   ];
 
   if (order.notes) {
-    lines.push(`Notes: ${order.notes}`);
+    enLines.push(`Notes: ${order.notes}`);
+    arLines.push(`ملاحظات: ${order.notes}`);
   }
 
   if (status === 'Pending Confirmation' || status === 'Confirmed') {
-    lines.push('', `Please reply to confirm so we can proceed smoothly.`);
+    enLines.push(``, `Please reply to confirm so we can proceed smoothly.`);
+    arLines.push(``, `يرجى الرد للتأكيد حتى نتمكن من استكمال الطلب بسلاسة.`);
   }
 
-  return lines.join('\n');
+  return `${enLines.join('\n')}\n\n\n${arLines.join('\n')}`;
 }
 
 export function buildAdminWhatsAppCustomerUrl(order) {

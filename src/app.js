@@ -19,6 +19,7 @@ import {
 } from './catalog.js';
 import {
   ADMIN_EMAIL,
+  PAYMENT_CONFIG,
   buildAdminWhatsAppCustomerUrl,
   buildWhatsAppOrderMessage,
   buildWhatsAppOrderUrl,
@@ -28,6 +29,7 @@ import {
   fetchAllOrders,
   fetchAllProductsAdmin,
   fetchShippingConfig,
+  getPaymentMethodKey,
   isFirebaseConfigured,
   loadCartItems,
   loadPendingOrderDraft,
@@ -1427,7 +1429,106 @@ function renderReceiptView() {
   receiptEl.hidden = false;
 
   const paymentMethodObj = getPaymentMethodInfo(r.paymentMethod);
+  const methodKey = getPaymentMethodKey(r.paymentMethod);
   const whatsappUrl = buildWhatsAppOrderUrl(r);
+
+  const copyRows = [
+    { label: 'Order ID', value: r.orderId, copyValue: r.orderId },
+    {
+      label: 'Total Amount',
+      value: formatEgp(r.totalAmount),
+      copyValue: String(r.totalAmount),
+    },
+  ];
+
+  let cardBadge = 'Pay on Arrival';
+  let cardDesc =
+    'No advance transfer needed. Please keep the exact total ready in cash when the courier arrives after WhatsApp confirmation.';
+  let extraPendingNote = '';
+
+  if (methodKey === 'vodafone_cash') {
+    cardBadge = 'Wallet Transfer';
+    cardDesc =
+      'Transfer the total amount to our mobile wallet below, then attach your transfer screenshot in WhatsApp.';
+    if (PAYMENT_CONFIG.vodafoneCashNumber) {
+      copyRows.push({
+        label: 'Vodafone Cash / Wallet Number',
+        value: PAYMENT_CONFIG.vodafoneCashNumber,
+        copyValue: PAYMENT_CONFIG.vodafoneCashNumber,
+      });
+    } else {
+      extraPendingNote =
+        'Our verified wallet number will be shared immediately after you tap Confirm Order on WhatsApp.';
+    }
+  } else if (methodKey === 'bank_transfer') {
+    cardBadge = 'InstaPay / Bank';
+    cardDesc =
+      'Send the total amount using the InstaPay handle or IBAN below, then attach your transfer screenshot in WhatsApp.';
+    if (PAYMENT_CONFIG.bankAliasOrIban) {
+      copyRows.push({
+        label: 'InstaPay Handle / IBAN',
+        value: PAYMENT_CONFIG.bankAliasOrIban,
+        copyValue: PAYMENT_CONFIG.bankAliasOrIban,
+      });
+    }
+    if (PAYMENT_CONFIG.bankBeneficiaryName) {
+      copyRows.push({
+        label: 'Beneficiary Name',
+        value: PAYMENT_CONFIG.bankBeneficiaryName,
+        copyValue: PAYMENT_CONFIG.bankBeneficiaryName,
+      });
+    }
+    if (!PAYMENT_CONFIG.bankAliasOrIban && !PAYMENT_CONFIG.bankBeneficiaryName) {
+      extraPendingNote =
+        'Our InstaPay handle and bank transfer details will be shared immediately after you tap Confirm Order on WhatsApp.';
+    }
+  }
+
+  const copyRowsHtml = copyRows
+    .map(
+      (row, idx) => `
+      <div class="receipt-copy-row">
+        <div class="receipt-copy-meta">
+          <span class="receipt-copy-label">${escapeHtml(row.label)}</span>
+          <span class="receipt-copy-value">${escapeHtml(row.value)}</span>
+        </div>
+        <button
+          type="button"
+          class="receipt-copy-btn"
+          data-copy-value="${escapeHtml(row.copyValue)}"
+          data-copy-label="${escapeHtml(row.label)}"
+          aria-label="Copy ${escapeHtml(row.label)}"
+          id="receipt-copy-field-${idx}"
+        >
+          <span>Copy</span>
+        </button>
+      </div>
+    `
+    )
+    .join('');
+
+  const paymentInstructionsHtml = `
+    <div class="receipt-payment-card ${methodKey === 'cod' ? 'receipt-payment-card--cod' : ''}">
+      <div class="receipt-payment-card-head">
+        <span class="receipt-payment-card-title">${escapeHtml(paymentMethodObj.label)} Instructions</span>
+        <span class="receipt-payment-badge">${escapeHtml(cardBadge)}</span>
+      </div>
+      <p class="receipt-payment-card-desc">${escapeHtml(cardDesc)}</p>
+      <div class="receipt-payment-details">
+        ${copyRowsHtml}
+      </div>
+      ${
+        extraPendingNote
+          ? `<p class="receipt-payment-card-desc" style="color: var(--slate);">${escapeHtml(extraPendingNote)}</p>`
+          : ''
+      }
+      ${
+        methodKey !== 'cod'
+          ? `<p class="receipt-payment-hint">After transferring, tap "Confirm Order on WhatsApp" below and attach your transfer screenshot in the chat.</p>`
+          : ''
+      }
+    </div>
+  `;
 
   const itemsRowsHtml = (r.items || [])
     .map(
@@ -1497,10 +1598,6 @@ function renderReceiptView() {
       ${itemsRowsHtml}
     </div>
 
-    <div class="receipt-payment-note">
-      <strong>${escapeHtml(paymentMethodObj.label)}:</strong> ${escapeHtml(paymentMethodObj.instructions)}
-    </div>
-
     <div class="receipt-totals">
       <div class="receipt-total-row">
         <span>Cart Subtotal (${r.totalQuantity} pcs)</span>
@@ -1518,6 +1615,8 @@ function renderReceiptView() {
       </div>
     </div>
 
+    ${paymentInstructionsHtml}
+
     <div class="receipt-actions" style="flex-wrap: wrap;">
       <a href="${escapeHtml(whatsappUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-whatsapp" style="padding: 12px 20px; min-height: 44px; font-size: 14px; flex: 1 1 200px;">
         Confirm Order on WhatsApp
@@ -1533,6 +1632,45 @@ function renderReceiptView() {
       </button>
     </div>
   `;
+
+  receiptEl.querySelectorAll('.receipt-copy-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const valueToCopy = btn.getAttribute('data-copy-value') || '';
+      const label = btn.getAttribute('data-copy-label') || 'Value';
+      if (!valueToCopy) return;
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(valueToCopy);
+        copied = true;
+      } catch {
+        const tempInput = document.createElement('textarea');
+        tempInput.value = valueToCopy;
+        tempInput.setAttribute('readonly', '');
+        tempInput.style.position = 'fixed';
+        tempInput.style.opacity = '0';
+        document.body.appendChild(tempInput);
+        tempInput.select();
+        try {
+          copied = document.execCommand('copy');
+        } catch {
+          copied = false;
+        }
+        document.body.removeChild(tempInput);
+      }
+      if (copied) {
+        const textSpan = btn.querySelector('span');
+        if (textSpan) textSpan.textContent = 'Copied';
+        btn.classList.add('is-copied');
+        showToast(`${label} copied.`);
+        window.setTimeout(() => {
+          if (textSpan) textSpan.textContent = 'Copy';
+          btn.classList.remove('is-copied');
+        }, 2000);
+      } else {
+        showToast(`Copy manually: ${valueToCopy}`);
+      }
+    });
+  });
 
   document
     .getElementById('receipt-copy-wa-btn')

@@ -2893,6 +2893,132 @@ img {
   font-size: 13px;
 }
 
+.receipt-payment-card {
+  margin-top: 8px;
+  margin-bottom: 16px;
+  padding: 16px;
+  border-radius: var(--radius-lg);
+  background-color: rgba(0, 166, 166, 0.06);
+  border: 1px solid rgba(0, 166, 166, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.receipt-payment-card--cod {
+  background-color: var(--surface-muted);
+  border-color: var(--border-strong);
+}
+
+.receipt-payment-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.receipt-payment-card-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.receipt-payment-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: rgba(0, 166, 166, 0.14);
+  color: var(--teal-dark);
+}
+
+.receipt-payment-card--cod .receipt-payment-badge {
+  background-color: #E2E8F0;
+  color: var(--navy);
+}
+
+.receipt-payment-card-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+.receipt-payment-details {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.receipt-copy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background-color: var(--white);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.receipt-copy-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.receipt-copy-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--slate);
+}
+
+.receipt-copy-value {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--navy);
+  overflow-wrap: anywhere;
+}
+
+.receipt-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  min-height: 32px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background-color: var(--surface-muted);
+  color: var(--navy);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.receipt-copy-btn:hover {
+  background-color: #E2E8F0;
+  border-color: var(--navy);
+}
+
+.receipt-copy-btn.is-copied {
+  background-color: var(--teal-dark);
+  border-color: var(--teal-dark);
+  color: var(--white);
+}
+
+.receipt-payment-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--teal-dark);
+  font-weight: 500;
+}
+
 .receipt-payment-note {
   margin-top: 16px;
   padding: 12px 14px;

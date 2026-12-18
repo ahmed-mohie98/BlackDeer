@@ -97,9 +97,11 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'orderId', 'customerName', 'phone', 'governorate', 'address',
           'paymentMethod', 'items', 'totalQuantity', 'subtotalAmount',
-          'shippingFee', 'totalAmount', 'notes', 'status', 'createdAt', 'updatedAt'
+          'shippingFee', 'totalAmount', 'notes', 'status', 'createdAt',
+          'updatedAt', 'sheetOrderId'
         ])
         && data.orderId is string && data.orderId.size() >= 6 && data.orderId.size() <= 24 && data.orderId.matches('^BD-[0-9]{4}-[A-Z0-9]{4,8}$')
+        && (!('sheetOrderId' in data) || (data.sheetOrderId is string && data.sheetOrderId.size() <= 40))
         && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 100
         && data.phone is string && data.phone.size() >= 10 && data.phone.size() <= 20 && data.phone.matches('^(\\+?20|0)?1[0125][0-9]{8}$')
         && data.governorate is string && data.governorate.size() >= 2 && data.governorate.size() <= 60
@@ -189,7 +191,7 @@ service cloud.firestore {
         && (isValidCartOrderFields(incoming()) || isValidLegacyOrderFields(incoming()))
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt', 'sheetOrderId']);
       allow delete: if isAdmin() && isValidId(orderDocId);
     }
 

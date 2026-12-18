@@ -41,6 +41,7 @@ import {
   signInWithGoogle,
   submitOrderBooking,
   subscribeToAuth,
+  syncOrderStatusToSheets,
   toggleProductVisibility,
   updateOrderStatus,
   updateProductStock,
@@ -2794,15 +2795,21 @@ function renderAdminDrawer() {
 
   bodyEl.querySelectorAll('select[data-order-status]').forEach((sel) => {
     sel.addEventListener('change', async (e) => {
-      const orderId = sel.getAttribute('data-order-status');
+      const orderDocId = sel.getAttribute('data-order-status');
       const nextStatus = e.target.value;
-      if (!orderId) return;
+      if (!orderDocId) return;
+      const targetOrder = state.admin.orders.find((o) => o.id === orderDocId);
       try {
-        await updateOrderStatus(orderId, nextStatus);
+        await updateOrderStatus(orderDocId, nextStatus);
         state.admin.orders = state.admin.orders.map((o) =>
-          o.id === orderId ? { ...o, status: nextStatus } : o
+          o.id === orderDocId ? { ...o, status: nextStatus } : o
         );
         renderAdminDrawer();
+        void syncOrderStatusToSheets({
+          orderId: targetOrder?.orderId || orderDocId,
+          sheetOrderId: targetOrder?.sheetOrderId || '',
+          status: nextStatus,
+        });
       } catch (err) {
         state.admin.errorMessage =
           err instanceof Error ? err.message : 'Failed to update order status.';

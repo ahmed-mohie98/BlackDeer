@@ -167,6 +167,11 @@
           "type": "string",
           "format": "date-time",
           "description": "Server timestamp when the booking was last updated."
+        },
+        "sheetOrderId": {
+          "type": "string",
+          "description": "Optional Google Sheets row identifier (e.g. BDO/XXXX) returned by Apps Script on order creation.",
+          "maxLength": 40
         }
       },
       "required": [

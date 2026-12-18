@@ -915,9 +915,23 @@ export function buildAdminWhatsAppCustomerUrl(order) {
     : `https://wa.me/?text=${encoded}`;
 }
 
+function extractSheetOrderId(data) {
+  if (!data || typeof data !== 'object') return '';
+  const candidate =
+    data.sheetOrderId ??
+    data.sheet_order_id ??
+    data.orderRef ??
+    data.sheetId ??
+    '';
+  const normalized = String(candidate || '').trim();
+  return normalized.length <= 40 ? normalized : normalized.slice(0, 40);
+}
+
 export async function logOrderToGoogleSheets(order) {
   const webhookUrl = String(GOOGLE_SHEETS_WEBHOOK_URL || '').trim();
-  if (!webhookUrl || typeof fetch !== 'function') return;
+  if (!webhookUrl || typeof fetch !== 'function') {
+    return { sheetOrderId: '' };
+  }
 
   const itemsSummary = (Array.isArray(order.items) ? order.items : [])
     .map(
@@ -947,17 +961,67 @@ export async function logOrderToGoogleSheets(order) {
     controller !== null ? setTimeout(() => controller.abort(), 5000) : null;
 
   try {
-    await fetch(webhookUrl, {
+    const response = await fetch(webhookUrl, {
       method: 'POST',
-      mode: 'no-cors',
+      redirect: 'follow',
       headers: {
         'Content-Type': 'text/plain;charset=utf-8',
       },
       body: JSON.stringify(sheetPayload),
       ...(controller ? { signal: controller.signal } : {}),
     });
+
+    if (response && response.ok) {
+      const text = await response.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text);
+          const sheetOrderId = extractSheetOrderId(parsed);
+          return { sheetOrderId };
+        } catch {
+          return { sheetOrderId: '' };
+        }
+      }
+    }
+    return { sheetOrderId: '' };
   } catch (err) {
     console.warn('Google Sheets webhook logging skipped:', err);
+    return { sheetOrderId: '' };
+  } finally {
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+    }
+  }
+}
+
+export async function syncOrderStatusToSheets(payload) {
+  const webhookUrl = String(GOOGLE_SHEETS_WEBHOOK_URL || '').trim();
+  if (!webhookUrl || typeof fetch !== 'function') return;
+
+  const statusPayload = {
+    action: 'updateStatus',
+    orderId: String(payload?.orderId || '').trim(),
+    sheetOrderId: String(payload?.sheetOrderId || '').trim(),
+    status: String(payload?.status || '').trim(),
+  };
+
+  const controller =
+    typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId =
+    controller !== null ? setTimeout(() => controller.abort(), 5000) : null;
+
+  try {
+    await fetch(webhookUrl, {
+      method: 'POST',
+      mode: 'no-cors',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      body: JSON.stringify(statusPayload),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch (err) {
+    console.warn('Google Sheets status sync skipped:', err);
   } finally {
     if (timeoutId !== null) {
       clearTimeout(timeoutId);
@@ -1103,10 +1167,27 @@ export async function submitOrderBooking(
       totalAmount,
       notes: cleanNotes,
       status: 'Pending Confirmation',
+      sheetOrderId: '',
       createdAtIso: new Date().toISOString(),
     };
 
-    void logOrderToGoogleSheets(savedReceipt);
+    void logOrderToGoogleSheets(savedReceipt).then((result) => {
+      const sheetOrderId = String(result?.sheetOrderId || '').trim().slice(0, 40);
+      if (!sheetOrderId) return;
+      savedReceipt.sheetOrderId = sheetOrderId;
+      if (
+        db &&
+        auth?.currentUser?.email &&
+        auth.currentUser.email.toLowerCase() === ADMIN_EMAIL.toLowerCase()
+      ) {
+        void updateDoc(doc(db, 'orders', orderDocId), {
+          sheetOrderId,
+          updatedAt: serverTimestamp(),
+        }).catch((err) => {
+          console.warn('Could not save sheetOrderId to Firestore:', err);
+        });
+      }
+    });
 
     return savedReceipt;
   } catch (error) {
@@ -1167,6 +1248,7 @@ export async function fetchAllOrders() {
       return {
         id: d.id,
         orderId: String(data.orderId || d.id),
+        sheetOrderId: String(data.sheetOrderId || ''),
         customerName: String(data.customerName || ''),
         phone: String(data.phone || ''),
         governorate: String(data.governorate || ''),
